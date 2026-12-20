@@ -33,6 +33,7 @@ class Stage2Plan:
     q: float
     stride: int
     seed: int
+    epoch: int = 0
 
     def __post_init__(self) -> None:
         size = len(self.ids)
@@ -164,7 +165,7 @@ def plan_sample(
     start = rng.randrange(max_start + 1)
     ids = tuple(start + stride * index for index in range(cfg.active_count))
     sigmas, new, q = _noise(rng, cfg)
-    return Stage2Plan(sample_key, source, total, ids, sigmas, new, q, stride, plan_seed)
+    return Stage2Plan(sample_key, source, total, ids, sigmas, new, q, stride, plan_seed, epoch)
 
 
 def _population(

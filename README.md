@@ -81,8 +81,10 @@ python train.py --stage stage1 --dry-run
 [Stage 2](docs/stage2.md) uses the same data and a trained Stage 1 adapter.
 The [Stage 2 preset](configs/stage2.yaml) loads `outputs/stage1/best.safetensors` by default.
 Both stages adapt video attention and AdaLN at rank 128 and FFN at rank 64.
-The [isolated overfit experiment](docs/overfit.md) uses its own copies of 80 Short
-and 20 Long training clips, settings and output directories.
+The [isolated overfit experiment](docs/overfit.md) freezes a manifest of 75 Short
+and 25 Long training originals without copying the production media or caches.
+Its generated configs, checkpoints, validation renders and logs remain under
+`outputs/overfit75_25/` and are not production results.
 
 ```bash
 python train.py --stage stage2 --check-data

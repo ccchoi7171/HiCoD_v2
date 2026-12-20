@@ -36,31 +36,32 @@ from training.stage1.sampling import sample_sigmas, simulate
 from training.stage1.validation import check_validation, evaluate, validation_spec
 from training.trainer import accumulated_step, load_lora, resume, save_checkpoint
 
-MAX_EPOCHS = 5
-
 
 def _check_config(cfg: dict) -> None:
     if cfg.get("stage") != "stage1" or cfg["spatial_mask"]["canvas_size"] != 768:
         raise ValueError("Stage 1 requires its own 768px configuration")
+    if type(cfg["seed"]) is not int or not 0 <= cfg["seed"] < 2**63:
+        raise ValueError("Expected a nonnegative 63-bit seed")
     for name in (
         "epochs",
+        "batch_size",
         "gradient_accumulation_steps",
         "active_count",
         "long_min_stride",
         "long_repeats",
         "save_every_samples",
         "log_every",
+        "validate_every_epochs",
     ):
         if type(cfg[name]) is not int or cfg[name] < 1:
             raise ValueError(f"Expected positive integer {name}")
-    if type(cfg["cpu_prefetch"]) is not bool:
-        raise ValueError("cpu_prefetch must be true or false")
-    if not 1 <= cfg["epochs"] <= MAX_EPOCHS:
-        raise ValueError("Stage 1 supports an explicit budget of 1 through 5 epochs")
-    if (cfg["active_count"], cfg["long_repeats"], cfg["long_min_stride"]) != (16, 3, 2):
-        raise ValueError("Final Stage 1 requires 16 actives, 3 Long repeats and minimum stride 2")
-    if type(cfg["validation_limit"]) is not int or cfg["validation_limit"] < 0:
-        raise ValueError("validation_limit must be a nonnegative integer")
+    if type(cfg["cpu_prefetch"]) is not bool or type(cfg["gradient_checkpointing"]) is not bool:
+        raise ValueError("cpu_prefetch and gradient_checkpointing must be true or false")
+    if (cfg["active_count"], cfg["long_min_stride"]) != (16, 2):
+        raise ValueError("Stage 1 requires 16 actives and minimum Long stride 2")
+    for name in ("validation_limit", "short_limit", "long_limit"):
+        if type(cfg[name]) is not int or cfg[name] < 0:
+            raise ValueError(f"{name} must be a nonnegative integer")
     if not 0 <= cfg["prompt_sigma"] <= 1 or not 0 <= cfg["caption_dropout"] <= 1:
         raise ValueError("prompt_sigma and caption_dropout must lie in [0,1]")
     for key in ("learning_rate", "final_learning_rate", "max_grad_norm", "weight_decay"):
@@ -97,6 +98,20 @@ def _subset(samples: list[Sample], split: str, limit: int, seed: int) -> list[Sa
     for subset in ("121f", "longvideos"):
         group = [s for s in samples if s.subset == subset and s.split == split]
         random.Random(f"{seed}/{split}/{subset}").shuffle(group)
+        rows.extend(group[:limit] if limit else group)
+    return rows
+
+
+def _training_subset(samples: list[Sample], cfg: dict) -> list[Sample]:
+    """Choose a stable per-subset pool before epoch shuffling and resampling."""
+    if not cfg["short_limit"] and not cfg["long_limit"]:
+        return [sample for sample in samples if sample.split == "train"]
+    rows = []
+    for subset, key in (("121f", "short_limit"), ("longvideos", "long_limit")):
+        group = [sample for sample in samples if sample.subset == subset and sample.split == "train"]
+        group.sort(key=lambda sample: sample.id)
+        random.Random(f"{cfg['seed']}/train/{subset}").shuffle(group)
+        limit = cfg[key]
         rows.extend(group[:limit] if limit else group)
     return rows
 
@@ -181,9 +196,12 @@ def _step(model, params, optimizer, inputs, count, cfg, empty_prompt, profile):
                 error.add_note(f"Stage 1 sample {info['subset']}/{info['id']}, repeat {info['repeat']}")
                 raise
 
-    loss, norm, _ = accumulated_step(
-        params, optimizer, losses(), local_count, cfg["max_grad_norm"], global_count=count if world > 1 else None
-    )
+    from training.metrics import update_metrics
+
+    with update_metrics(optimizer, model, profile and bool(cfg.get("overfit_manifest"))) as metrics:
+        loss, norm, _ = accumulated_step(
+            params, optimizer, losses(), local_count, cfg["max_grad_norm"], global_count=count if world > 1 else None
+        )
     if world > 1 and profile:
         shards: list[list[dict]] = [[] for _ in range(world)]
         dist.all_gather_object(shards, samples)
@@ -195,19 +213,20 @@ def _step(model, params, optimizer, inputs, count, cfg, empty_prompt, profile):
         "effective_batch": count,
         "seconds": timestamp(device, profile) - tick,
         "peak_gib": torch.cuda.max_memory_allocated(device) / 2**30 if cuda else 0,
+        **metrics,
     }
 
 
 def _signature(cfg: dict, fingerprint: str) -> dict:
-    # The linear horizon is always MAX_EPOCHS, so a shorter run can be extended
-    # safely without changing any previously applied learning rate.
-    mutable = {"output_dir", "resume", "epochs", "log_every", "device", "cpu_prefetch"}
+    # Epoch budget determines the LR horizon and therefore belongs to the
+    # exact resume contract. Logging and device placement do not.
+    mutable = {"output_dir", "resume", "log_every", "device", "cpu_prefetch"}
     settings = {k: v for k, v in cfg.items() if k not in mutable}
     digest = hashlib.sha256(json.dumps(settings, sort_keys=True).encode())
     digest.update(project_path(cfg["base_config"]).read_bytes())
     return {
         "stage": "stage1",
-        "version": 2,
+        "version": 3,
         "world_size": _rank_world()[1],
         "seed": cfg["seed"],
         "index": fingerprint,
@@ -264,10 +283,10 @@ def _publish_checkpoint_alias(source: Path, alias: Path) -> None:
 
 def _train(cfg, model, params, empty_prompt, training, held_out, report, output):
     rank, world = _rank_world()
-    accum = cfg["gradient_accumulation_steps"] * world
+    accum = cfg["batch_size"] * cfg["gradient_accumulation_steps"] * world
     per_epoch = len(_epoch(training, cfg, 0))
     updates = math.ceil(per_epoch / accum)
-    total_updates = updates * MAX_EPOCHS
+    total_updates = updates * cfg["epochs"]
     data_spec = _signature(cfg, report["fingerprint"])
     if world > 1:
         signatures = [None] * world
@@ -316,6 +335,9 @@ def _train(cfg, model, params, empty_prompt, training, held_out, report, output)
     split_path = output / "split.json"
     with _writer() as writer:
         if writer:
+            from training.metrics import save_config
+
+            save_config(output, cfg)
             if split_path.exists():
                 if json.loads(split_path.read_text()) != report["members"]:
                     raise ValueError("Recorded split and index disagree")
@@ -332,11 +354,17 @@ def _train(cfg, model, params, empty_prompt, training, held_out, report, output)
                 effective_batch=accum,
                 updates_per_epoch=updates,
                 total_updates=total_updates,
-                validation_after_samples=[per_epoch * i for i in range(1, cfg["epochs"] + 1)],
+                validation_after_samples=[
+                    per_epoch * epoch
+                    for epoch in range(1, cfg["epochs"] + 1)
+                    if epoch % cfg["validate_every_epochs"] == 0 or epoch == cfg["epochs"]
+                ],
+                validate_every_epochs=cfg["validate_every_epochs"],
                 checkpoint_every_samples=cfg["save_every_samples"],
             )
 
     def save_canonical(name: str, *, best: bool) -> None:
+        started = timestamp(model.device, True)
         state.update(scheduler=scheduler.state_dict(), scaler=None, python_rng=random.getstate())
         path = output / f"{name}.safetensors"
         save_checkpoint(path, model, optimizer, step, model.device, data_spec, stage_state=state)
@@ -348,6 +376,8 @@ def _train(cfg, model, params, empty_prompt, training, held_out, report, output)
         _record(
             log,
             event="checkpoint",
+            checkpoint_s=timestamp(model.device, True) - started,
+            epoch_s=timestamp(model.device, True) - epoch_started if not state["next_sample"] and full_epoch else None,
             path=(
                 path.relative_to(project_path(".")).as_posix()
                 if path.is_relative_to(project_path("."))
@@ -361,7 +391,30 @@ def _train(cfg, model, params, empty_prompt, training, held_out, report, output)
             best=best,
         )
 
+    if cfg.get("overfit_manifest") and not cfg["resume"]:
+        with _writer() as writer:
+            if writer:
+                started = timestamp(model.device, True)
+                baseline = evaluate(model, held_out, cfg)
+                _record(
+                    log,
+                    event="validation",
+                    epoch=0,
+                    completed_samples=0,
+                    baseline=True,
+                    validation_s=timestamp(model.device, True) - started,
+                    **baseline,
+                    best=state["best"],
+                    history=state["history"],
+                )
+                if cfg.get("render_validation"):
+                    from training.render import render_validation
+
+                    _record(log, event="render", **render_validation(model, held_out, cfg, output, 0))
+
     for epoch in range(state["epoch"], cfg["epochs"]):
+        epoch_started = timestamp(model.device, True)
+        full_epoch = state["next_sample"] == 0
         draws = _epoch(training, cfg, epoch)
         for start in range(state["next_sample"], per_epoch, accum):
             group = draws[start : start + accum]
@@ -369,7 +422,7 @@ def _train(cfg, model, params, empty_prompt, training, held_out, report, output)
             end = start + len(group)
             previous_samples = state["completed_samples"]
             applied_lr = optimizer.param_groups[0]["lr"]
-            profile = step == 1 or step % cfg["log_every"] == 0 or end == per_epoch
+            profile = bool(cfg.get("overfit_manifest")) or step == 1 or step % cfg["log_every"] == 0 or end == per_epoch
             stats = _step(
                 model,
                 params,
@@ -381,6 +434,10 @@ def _train(cfg, model, params, empty_prompt, training, held_out, report, output)
                 profile,
             )
             scheduler.step()
+            if cfg.get("overfit_manifest") and (
+                not stats["grad_norm"] or any(parameter.grad is None for parameter in params)
+            ):
+                raise RuntimeError("Missing Stage 1 LoRA gradient in overfit training")
             state.update(
                 epoch=epoch + int(end == per_epoch),
                 next_sample=end % per_epoch,
@@ -400,12 +457,17 @@ def _train(cfg, model, params, empty_prompt, training, held_out, report, output)
                 )
             epoch_end = end == per_epoch
             improved = False
-            if epoch_end:
+            validate_epoch = epoch_end and (
+                state["epoch"] % cfg["validate_every_epochs"] == 0 or state["epoch"] == cfg["epochs"]
+            )
+            if validate_epoch:
                 # Free completed gradients before encoding the held-out clips.
                 optimizer.zero_grad(set_to_none=True)
                 with _writer() as writer:
                     if writer:
+                        started = timestamp(model.device, True)
                         result = evaluate(model, held_out, cfg)
+                        validation_s = timestamp(model.device, True) - started
                         value = result["loss"]
                         state["history"].append([state["completed_samples"], value])
                         improved = state["best"] is None or value < state["best"]
@@ -417,10 +479,19 @@ def _train(cfg, model, params, empty_prompt, training, held_out, report, output)
                             step=step,
                             epoch=state["epoch"],
                             completed_samples=state["completed_samples"],
+                            validation_s=validation_s,
                             **result,
                             best=state["best"],
                             history=state["history"],
                         )
+                        if cfg.get("render_validation"):
+                            from training.render import render_validation
+
+                            _record(
+                                log,
+                                event="render",
+                                **render_validation(model, held_out, cfg, output, state["epoch"]),
+                            )
             periodic = _checkpoint_due(previous_samples, state["completed_samples"], cfg["save_every_samples"])
             if periodic or epoch_end:
                 if world > 1:
@@ -429,7 +500,13 @@ def _train(cfg, model, params, empty_prompt, training, held_out, report, output)
                     dist.all_gather_object(state["rank_rng"], (random.getstate(), torch.get_rng_state(), gpu_rng))
                 with _writer() as writer:
                     if writer:
-                        name = f"sample_{state['completed_samples']:09d}" if periodic else "last"
+                        name = (
+                            f"epoch_{state['epoch']:03d}"
+                            if cfg.get("overfit_manifest") and epoch_end
+                            else f"sample_{state['completed_samples']:09d}"
+                            if periodic
+                            else "last"
+                        )
                         save_canonical(name, best=improved)
 
 
@@ -503,16 +580,29 @@ def run(
     if simulate_count is not None:
         _record(None, event="simulation", **simulate(cfg, simulate_count))
         return
-    samples, report = _overfit_index or build_index(cfg, staging=staging, partial=allow_partial, selected=selected)
+    if _overfit_index is not None:
+        samples, report = _overfit_index
+    elif cfg.get("overfit_manifest"):
+        from training.overfit import experiment_index
+
+        samples, report = experiment_index(cfg)
+    else:
+        samples, report = build_index(cfg, staging=staging, partial=allow_partial, selected=selected)
     world = dist.get_world_size() if dist.is_initialized() else int(os.environ.get("WORLD_SIZE", "1"))
+    training = _training_subset(samples, cfg)
+    selected_samples = len(_epoch(training, cfg, 0))
     plan = {}
     for name in ("splits", "usable_splits"):
         split = report[name]
         n = split["121f"]["train"] + cfg["long_repeats"] * split["longvideos"]["train"]
         plan[name] = {
             "samples": n,
-            "updates": math.ceil(n / (cfg["gradient_accumulation_steps"] * world)),
+            "updates": math.ceil(n / (cfg["batch_size"] * cfg["gradient_accumulation_steps"] * world)),
         }
+    plan["selected"] = {
+        "samples": selected_samples,
+        "updates": math.ceil(selected_samples / (cfg["batch_size"] * cfg["gradient_accumulation_steps"] * world)),
+    }
     _record(
         None,
         event="inventory",
@@ -525,8 +615,11 @@ def run(
         return
     if selected and any(s.split != ("validation" if validate else "train") for s in samples):
         raise ValueError("Named samples must belong to the requested split. Test IDs are excluded.")
-    training = [s for s in samples if s.split == "train"]
-    held_out = _subset(samples, "validation", cfg["validation_limit"], cfg["seed"])
+    held_out = (
+        [sample for sample in samples if sample.split == "validation"]
+        if cfg.get("overfit_manifest")
+        else _subset(samples, "validation", cfg["validation_limit"], cfg["seed"])
+    )
     if dry_run and not selected:
         training = _subset(training, "train", 1, cfg["seed"])
     if (not validate and not training) or (not dry_run and not held_out):
@@ -573,6 +666,8 @@ def _execute(cfg, training, held_out, report, output, dry_run, validation, diagn
         empty_prompt = model.encode_text("")
         model.release_auxiliaries()
     trainable = load_lora(model, cfg["resume"])
+    base = model.load_transformer().get_base_model()
+    base.set_gradient_checkpointing(cfg["gradient_checkpointing"])
     params = list(trainable.values())
     # Initialize the frozen connector before restoring the training RNG.
     first = training[0]
@@ -584,7 +679,7 @@ def _execute(cfg, training, held_out, report, output, dry_run, validation, diagn
         load_s=timestamp(device, True) - start,
         trainable=sum(p.numel() for p in params),
         lora=model.strategy_config.lora.model_dump(),
-        gradient_checkpointing=model.strategy_config.optimizer.gradient_checkpointing,
+        gradient_checkpointing=base._enable_gradient_checkpointing,
         prompt_sigma=cfg["prompt_sigma"],
         caption_dropout=cfg["caption_dropout"],
     )

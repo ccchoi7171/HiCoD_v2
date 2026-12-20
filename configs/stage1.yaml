@@ -50,6 +50,8 @@ spatial_mask:
   asymmetric_split: [0.30, 0.70]
 
 cpu_prefetch: true  # At most one decoded draw ahead inside an accumulation group
+batch_size: 1  # Serial videos per device; accumulation forms the effective batch.
+gradient_checkpointing: true
 epochs: 5
 gradient_accumulation_steps: 4  # One joint sample per forward. Flush the tail each epoch.
 learning_rate: 0.0001
@@ -57,8 +59,13 @@ final_learning_rate: 0.00001
 weight_decay: 0.01
 max_grad_norm: 1.0
 validation_limit: 0  # Once at each epoch end. 0 uses all held-out originals.
+validate_every_epochs: 1
+short_limit: 0  # 0 uses the complete immutable training pool.
+long_limit: 0
 
 output_dir: outputs/stage1
 resume: null
+overfit_manifest: null  # Restricted experiment entry points may supply a fixed train/validation manifest.
+render_validation: false
 save_every_samples: 5000  # First completed optimizer update at or beyond each boundary.
 log_every: 10

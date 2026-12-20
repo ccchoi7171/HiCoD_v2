@@ -38,16 +38,34 @@ def cases_for(sample: Sample, cfg: dict, *, validation: bool = False) -> list[St
     """Return exactly one deterministic draw, independent of the inference schedule."""
     key, total, source = descriptor(sample)
     epoch = -1 if validation else 0
-    return [plan_sample(key, total, source, SamplerConfig.from_dict(cfg["sampling"]), seed=cfg["seed"], epoch=epoch)]
+    return [
+        plan_sample(
+            key,
+            total,
+            source,
+            SamplerConfig.from_dict(cfg["sampling"]),
+            seed=cfg["seed"],
+            epoch=epoch,
+        )
+    ]
 
 
 def validation_spec(cfg: dict, held_out: list[Sample], *, partial: bool = False) -> dict:
     """Bind the complete validation split and fixed draw policy to a checkpoint."""
     policy = {
-        key: cfg[key] for key in ("seed", "precision", "spatial_mask", "hierarchical", "memory", "sampling", "utility")
+        key: cfg[key]
+        for key in (
+            "seed",
+            "precision",
+            "spatial_mask",
+            "hierarchical",
+            "memory",
+            "sampling",
+            "utility",
+        )
     }
     policy["version"] = 3
-    policy["score"] = SCORE_WEIGHTS
+    policy["score"] = "short_mean" if cfg.get("overfit_manifest") else SCORE_WEIGHTS
 
     def digest(value) -> str:
         return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
@@ -203,9 +221,17 @@ class _Distribution:
 def _add_utility(accumulators: dict[str, dict[str, _Distribution]], aux: UtilityAux | None) -> None:
     if aux is None:
         return
-    selections = [("all", torch.ones(len(aux.layout.kinds), dtype=torch.bool, device=aux.valid.device))]
+    selections = [
+        (
+            "all",
+            torch.ones(len(aux.layout.kinds), dtype=torch.bool, device=aux.valid.device),
+        )
+    ]
     selections.extend(
-        (kind, torch.tensor([value == kind for value in aux.layout.kinds], device=aux.valid.device))
+        (
+            kind,
+            torch.tensor([value == kind for value in aux.layout.kinds], device=aux.valid.device),
+        )
         for kind in ("observed", "generated", "memory")
     )
     for name, selection in selections:
@@ -271,8 +297,11 @@ def evaluate(model, held_out, cfg, *, diagnose=False) -> dict:
             "fm": _mean([row["losses"]["loss_fm"] for row in selected]),
         }
     short_fm, long_fm = by_source["short"]["fm"], by_source["long"]["fm"]
-    score = None
-    if short_fm is not None and long_fm is not None:
+    overfit = bool(cfg.get("overfit_manifest"))
+    if overfit and (short_fm is None or by_source["long"]["samples"]):
+        raise ValueError("The overfit validation set must contain fixed Short originals only")
+    score = short_fm if overfit else None
+    if not overfit and short_fm is not None and long_fm is not None:
         score = SCORE_WEIGHTS["short"] * short_fm + SCORE_WEIGHTS["long"] * long_fm
     by_active = {
         name: {
@@ -281,7 +310,12 @@ def evaluate(model, held_out, cfg, *, diagnose=False) -> dict:
         }
         for name in ("existing", "new")
     }
-    noise: dict[str, list[float]] = {"[0,.25)": [], "[.25,.5)": [], "[.5,.75)": [], "[.75,1]": []}
+    noise: dict[str, list[float]] = {
+        "[0,.25)": [],
+        "[.25,.5)": [],
+        "[.5,.75)": [],
+        "[.75,1]": [],
+    }
     for row in rows:
         for sigma, loss in zip(row["sigmas"], row["frame_fm"], strict=True):
             key = (
@@ -292,7 +326,7 @@ def evaluate(model, held_out, cfg, *, diagnose=False) -> dict:
         "loss": fmean(row["losses"]["loss_train"] for row in rows),
         "fm": fmean(row["losses"]["loss_fm"] for row in rows),
         "score": score,
-        "score_weights": dict(SCORE_WEIGHTS),
+        "score_weights": {"short": 1.0, "long": 0.0} if overfit else dict(SCORE_WEIGHTS),
         "surrogate_weighted_u2": fmean(row["losses"]["surrogate_weighted_u2"] for row in rows),
         "utility_target_mse": None,
         "utility_target_mse_measured": False,

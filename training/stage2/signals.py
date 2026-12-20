@@ -68,7 +68,7 @@ class UtilitySignalCapture:
         def receive(gradient: Tensor) -> None:
             selected_output = output[mask].float().cpu()
             selected_bias = bias_value[mask].float().cpu()
-            target = (-float(target_scale) * self.divisor * gradient.detach()[mask].float()).abs().cpu()
+            target = (-float(target_scale) * self.divisor * gradient.detach()[mask].float()).cpu()
             self._outputs.append(selected_output)
             self._biases.append(selected_bias)
             self._targets.append(target)
@@ -84,11 +84,21 @@ class UtilitySignalCapture:
         original_nonzero = bias != 0
         cast_nonzero = bf16 != 0
         preserved = cast_nonzero[original_nonzero].float().mean().item() if original_nonzero.any() else None
+        informative = target != 0
+        norm = output.norm() * target.norm()
         return {
             "utility_output": _distribution(output),
             "attention_bias": _distribution(bias),
             "attention_bias_bf16": _distribution(bf16),
-            "supervision_abs_target": _distribution(target),
+            "supervision_abs_target": _distribution(target.abs()),
+            "prediction_mse": (output - target).square().mean().item() if target.numel() else None,
+            "zero_prediction_mse": target.square().mean().item() if target.numel() else None,
+            "prediction_target_cosine": (output.dot(target) / norm).item() if norm > 0 else None,
+            "sign_agreement": (
+                (output[informative].sign() == target[informative].sign()).float().mean().item()
+                if informative.any()
+                else None
+            ),
             "bf16_nonzero_fraction": cast_nonzero.float().mean().item() if cast_nonzero.numel() else None,
             "bf16_preserved_nonzero_fraction": preserved,
         }

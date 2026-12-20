@@ -9,16 +9,57 @@ import torch
 from ltx_trainer.training_strategies.shared_config import LoraConfig
 
 ATTENTION = tuple(f"attn{i}.{projection}" for i in (1, 2) for projection in ("to_k", "to_q", "to_v", "to_out.0"))
+SELF_ATTENTION = tuple(name for name in ATTENTION if name.startswith("attn1."))
+CROSS_ATTENTION = tuple(name for name in ATTENTION if name.startswith("attn2."))
 FFN = ("ff.net.0.proj", "ff.net.2")
 ADALN = "adaln_single.linear"
-_SETTINGS = {"rank": 128, "alpha": 128, "dropout": 0.0, "ffn_rank": 64, "ffn_alpha": 64}
+_OPTIONAL = {
+    "self_rank",
+    "self_alpha",
+    "cross_rank",
+    "cross_alpha",
+    "adaln_rank",
+    "adaln_alpha",
+    "ffn_rank",
+    "ffn_alpha",
+}
+_REQUIRED = {"rank", "alpha", "dropout"}
 
 
 def validate_stage_lora(settings: dict) -> None:
-    if settings != _SETTINGS or any(type(settings[k]) is not int for k in _SETTINGS if k != "dropout"):
-        raise ValueError("Expected video LoRA 128/128 for attention and AdaLN, 64/64 for FFN, zero dropout")
-    if type(settings["dropout"]) not in (int, float):
-        raise ValueError("Expected numeric LoRA dropout")
+    if not isinstance(settings, dict) or not _REQUIRED <= settings.keys() or settings.keys() - _REQUIRED - _OPTIONAL:
+        raise ValueError(f"Expected LoRA fields {_REQUIRED} and optional per-module overrides {_OPTIONAL}")
+    if any(
+        type(settings[key]) is not int or settings[key] < (2 if key.endswith("rank") else 1)
+        for key in settings
+        if key != "dropout"
+    ):
+        raise ValueError("LoRA ranks must be integers >= 2 and alphas must be integers >= 1")
+    if type(settings["dropout"]) not in (int, float) or not 0 <= settings["dropout"] <= 1:
+        raise ValueError("LoRA dropout must lie in [0, 1]")
+
+
+def _pair(settings: dict, group: str) -> tuple[int, int]:
+    return settings.get(group + "_rank", settings["rank"]), settings.get(group + "_alpha", settings["alpha"])
+
+
+def _patterns(settings: dict, index: int) -> dict[str, int]:
+    patterns = {}
+    for group, targets in (("self", SELF_ATTENTION), ("cross", CROSS_ATTENTION), ("adaln", (ADALN,)), ("ffn", FFN)):
+        value = _pair(settings, group)[index]
+        default = settings[("rank", "alpha")[index]]
+        if value != default:
+            patterns.update({re.escape(name): value for name in targets})
+    return patterns
+
+
+def _complete_patterns(patterns: dict[str, int]) -> bool:
+    for targets in (SELF_ATTENTION, CROSS_ATTENTION, (ADALN,), FFN):
+        keys = {re.escape(name) for name in targets}
+        present = keys & patterns.keys()
+        if present and (len(present) != len(targets) or len({patterns[key] for key in present}) != 1):
+            return False
+    return True
 
 
 class MixedVideoLoRA(LoraConfig):
@@ -35,9 +76,20 @@ class MixedVideoLoRA(LoraConfig):
             alpha=settings["alpha"],
             dropout=settings["dropout"],
             target_modules=[*ATTENTION, ADALN, *FFN],
-            rank_pattern={re.escape(name): settings["ffn_rank"] for name in FFN},
-            alpha_pattern={re.escape(name): settings["ffn_alpha"] for name in FFN},
+            rank_pattern=_patterns(settings, 0),
+            alpha_pattern=_patterns(settings, 1),
         )
+
+    def pair_for(self, name: str) -> tuple[int, int]:
+        suffix = next((target for target in (*ATTENTION, ADALN, *FFN) if name.endswith(target)), None)
+        if suffix is None:
+            raise ValueError(f"Unknown video LoRA target {name}")
+        key = re.escape(suffix)
+        rank = self.rank_pattern.get(key, self.rank)
+        alpha = self.alpha_pattern.get(key, self.alpha)
+        if type(rank) is not int or type(alpha) is not int:
+            raise ValueError("LoRA rank and alpha metadata must be integers")
+        return rank, alpha
 
     def attach(self, base: torch.nn.Module) -> torch.nn.Module:
         from peft import LoraConfig as PeftLoraConfig
@@ -66,8 +118,7 @@ class MixedVideoLoRA(LoraConfig):
             raise ValueError(f"Incorrect video LoRA coverage. Missing {expected - actual}, extra {actual - expected}")
         for name in actual:
             layer = base.get_submodule(name)
-            pair = (_SETTINGS["ffn_rank"], _SETTINGS["ffn_alpha"]) if name.endswith(FFN) else (self.rank, self.alpha)
-            if (layer.r["default"], layer.lora_alpha["default"]) != pair:
+            if (layer.r["default"], layer.lora_alpha["default"]) != self.pair_for(name):
                 raise ValueError(f"Incorrect LoRA rank or alpha for {name}")
         return adapter
 
@@ -80,7 +131,17 @@ def read_adapter_lora(encoded: str) -> LoraConfig:
     targets = data.get("target_modules")
     if "rank_pattern" in data or "alpha_pattern" in data or (isinstance(targets, list) and ADALN in targets):
         saved = MixedVideoLoRA.model_validate(data, strict=True)
-        if saved != MixedVideoLoRA.from_settings(_SETTINGS):
+        expected_targets = [*ATTENTION, ADALN, *FFN]
+        allowed = {re.escape(name) for name in expected_targets}
+        if (
+            saved.target_modules != expected_targets
+            or set(saved.rank_pattern) - allowed
+            or set(saved.alpha_pattern) - allowed
+            or not _complete_patterns(saved.rank_pattern)
+            or not _complete_patterns(saved.alpha_pattern)
+            or any(value < 2 for value in saved.rank_pattern.values())
+            or any(value < 1 for value in saved.alpha_pattern.values())
+        ):
             raise ValueError("Incomplete or incompatible mixed video LoRA metadata")
         return saved
     return LoraConfig.model_validate(data)

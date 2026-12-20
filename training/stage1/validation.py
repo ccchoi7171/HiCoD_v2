@@ -107,7 +107,12 @@ def _sigma_bin(sigma: float) -> str:
 
 @torch.no_grad()
 def evaluate(
-    model: LTXVideo, samples: list[Sample], cfg: dict, *, diagnose: bool = False, inference_steps: int = 0
+    model: LTXVideo,
+    samples: list[Sample],
+    cfg: dict,
+    *,
+    diagnose: bool = False,
+    inference_steps: int = 0,
 ) -> dict:
     """Score both modes on every held-out original with one fixed mask, grid and epsilon."""
     if not samples or any(s.split != "validation" for s in samples):
@@ -115,6 +120,7 @@ def evaluate(
     was_training, python_rng = model.training, random.getstate()
     model.eval()
     primary: list[float] = []
+    per_original = []
     bins: dict[str, dict[str, list[dict]]] = defaultdict(lambda: defaultdict(list))
     probes = []
     devices = [model.device] if model.device.type == "cuda" else []
@@ -130,19 +136,23 @@ def evaluate(
                 example = prepare(model, draw, empty_prompt=None)
                 del draw
                 weighted = 0.0
+                by_mode = {}
                 for mode in MODES:
                     window, target = example.pair(model, cfg, mode)
                     args = (model, window, *example.text)
                     pred = predict_joint(*args, prompt_sigma=prompt)
                     loss = joint_loss(window, pred, target).item()
                     values = {"loss": loss}
+                    by_mode[mode] = loss
                     weighted += loss * cfg["noise_probabilities"][mode]
                     if diagnose:
                         isolated = predict_joint(*args, prompt_sigma=prompt, isolate_actives=True)
                         blocked = joint_loss(window, isolated, target).item()
                         change = joint_loss(window, isolated, pred).item()
                         values.update(
-                            isolated_loss=blocked, prediction_change_mse=change, error_reduction=blocked - loss
+                            isolated_loss=blocked,
+                            prediction_change_mse=change,
+                            error_reduction=blocked - loss,
                         )
                     if not all(map(math.isfinite, values.values())):
                         raise FloatingPointError(f"Non-finite validation metrics for {sample.id}/{mode}")
@@ -152,21 +162,43 @@ def evaluate(
                         bins["sigma"][_sigma_bin(sigma)].append({"loss": fm})
                 # Keep the same 80/20 policy for the checkpoint metric and its per-subset summaries.
                 primary.append(weighted)
+                if cfg.get("overfit_manifest"):
+                    per_original.append(
+                        {
+                            "id": sample.id,
+                            "loss": weighted,
+                            "mode_losses": by_mode,
+                            "mask_type": example.info["mask_type"],
+                            "bbox": example.info["bbox"],
+                            "seed": example.seed,
+                        }
+                    )
                 for key in ("subset", "source", "stride", "mask_type"):
                     bins[key][str(example.info[key])].append({"loss": weighted})
                 if inference_steps:
                     metrics = _rollout(model, example, prompt, inference_steps)
-                    probes.append(dict(subset=sample.subset, id=sample.id, ids=example.ids, **metrics))
+                    probes.append(
+                        dict(
+                            subset=sample.subset,
+                            id=sample.id,
+                            ids=example.ids,
+                            **metrics,
+                        )
+                    )
     finally:
         model.train(was_training)
         random.setstate(python_rng)
 
     def summarize(rows: list[dict]) -> dict:
-        return {"count": len(rows), **{key: fmean(row[key] for row in rows) for key in rows[0]}}
+        return {
+            "count": len(rows),
+            **{key: fmean(row[key] for row in rows) for key in rows[0]},
+        }
 
     return {
         "loss": fmean(primary),
         "originals": len(primary),
+        **({"samples": per_original} if per_original else {}),
         "groups": {axis: {name: summarize(rows) for name, rows in groups.items()} for axis, groups in bins.items()},
         "inference_steps": inference_steps,
         "inference": probes,

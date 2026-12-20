@@ -88,8 +88,20 @@ def read_draw(
     sample.assert_unchanged()
     if sample.subset not in ("121f", "longvideos"):
         raise ValueError("Unknown Stage 2 source subset")
-    draw_seed = f"{cfg['seed']}/{seed}/{sample.subset}/{sample.id}/{int(validation)}"
-    metadata = sample_mask(random.Random("mask/" + draw_seed), cfg["spatial_mask"])
+    if validation and cfg.get("overfit_manifest"):
+        from training.overfit import validation_seed
+
+        draw_seed = validation_seed(sample, cfg)
+        # Match the fixed Stage 1 validation draw's first mask attempt.
+        metadata = sample_mask(random.Random("mask/" + draw_seed + "/0"), cfg["spatial_mask"])
+    else:
+        draw_seed = f"{cfg['seed']}/{seed}/{sample.subset}/{sample.id}/{int(validation)}"
+        if cfg.get("overfit_manifest"):
+            from training.overfit import training_mask
+
+            metadata = training_mask(sample, cfg, epoch=plan.epoch)
+        else:
+            metadata = sample_mask(random.Random("mask/" + draw_seed), cfg["spatial_mask"])
     metadata["sample_id"] = sample.id
     read_done = time.perf_counter()
     gt, frames, valid = _read_gt(sample)
@@ -165,6 +177,7 @@ def read_draw(
         "generation_ratio": metadata["actual_generation_ratio"],
         "dropped": dropped,
         "mask_s": read_done - tick,
+        "read_s": (gt_done - read_done) + (cache_done - decoded_done),
         "decode_s": decoded_done - gt_done,
         "cache_text_s": (gt_done - read_done) + (cache_done - decoded_done),
     }

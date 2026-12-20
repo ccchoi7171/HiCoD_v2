@@ -143,8 +143,49 @@ apply zero-dropout [mixed video LoRA](../models/lora.py).
 
 The prompt AdaLN, timestep embedding MLP, scale-shift tables, original
 weights, VAE and text encoder stay frozen. Audio modules are excluded.
-All paths are relative to the project root. See also the
-[100-original overfit test](overfit.md).
+All paths are relative to the project root. See also the isolated
+[75-Short/25-Long overfit test](overfit.md).
+
+#### Shared command-line overrides
+
+The Stage 1 and Stage 2 YAML files are the source of defaults. A command-line
+option replaces the corresponding value only when that option is present;
+omitted options retain the loaded YAML value. `--min-learning-rate` writes
+`final_learning_rate`. `--short-per-long` writes
+`sampling.short_per_long`, while the LoRA family options write the nested
+`lora` mapping. The shared run controls are:
+
+```text
+--epochs --learning-rate --min-learning-rate
+--batch-size --gradient-accumulation-steps
+--gradient-checkpointing / --no-gradient-checkpointing
+--save-every-samples --validate-every-epochs --validation-limit
+--short-limit --long-limit --seed --output-dir --resume
+--lora-rank --lora-alpha --self-rank --self-alpha
+--cross-rank --cross-alpha --adaln-rank --adaln-alpha
+--ffn-rank --ffn-alpha --lora-dropout
+```
+
+`batch_size` is a serial group of video draws per device, not a tensor batch:
+each video still has its own forward. The effective update group is
+`batch_size * gradient_accumulation_steps * world_size` for Stage 1 and
+`batch_size * gradient_accumulation_steps` for single-process Stage 2. A
+partial epoch tail is averaged by its actual sample count. `short_limit` and
+`long_limit` deterministically cap the original training pool per subset;
+zero uses the complete pool. `validation_limit` is also per subset and zero
+uses every held-out original. Validation runs every
+`validate_every_epochs` epochs and always runs at the final epoch.
+
+Stage 1 additionally accepts `--long-repeats`; its 16-Active and minimum
+Long-stride invariants remain guarded even though their legacy flags still
+appear in `--help`. `--inference-steps` is restricted to explicit Stage 1
+validation. Stage 2 accepts `--short-per-long` and
+`--utility-learning-rate`. A fresh Stage 2 run uses `--stage1-adapter`; a
+resumed Stage 2 run uses `--resume`. The two flags are mutually exclusive.
+Supplying `--resume` also clears any `stage1_adapter` in the loaded YAML so a
+resume cannot silently load two initialization sources. `overfit_manifest`
+and `render_validation` are deliberately YAML-only controls created by the
+restricted overfit preparation path; they are not general training flags.
 
 #### Preflight and splits
 
@@ -248,18 +289,22 @@ python train.py --stage stage1 --config configs/stage1.yaml
 python train.py --stage stage1 --resume outputs/stage1/last.safetensors
 ```
 
-Each GPU processes one BF16 joint example at a time. AdamW uses weight
-decay 0.01, norm clipping 1.0 and four accumulated examples per GPU.
+Each GPU processes one BF16 joint example per forward. The default serial
+batch is one and AdamW uses weight decay 0.01, norm clipping 1.0 and four
+accumulated examples per GPU.
 Caption dropout is 0.1. One CPU worker can prepare the next draw within
 an update. Set `cpu_prefetch: false` to reduce peak host memory.
 
 For W processes launched by torchrun, each update partitions up to 4W
 consecutive examples from a shared epoch permutation. Sum gradients across
 ranks before clipping and average over the actual global count, including
-the last partial group. Each epoch has ceil((N_short + 3 N_long)/(4W))
-updates. The LR decays linearly from 1e-4 to 1e-5 over five such epochs.
-A shorter `--epochs` caps execution at that epoch while keeping the same LR
-horizon, so it can be extended to five with the same world size.
+the last partial group. With the defaults, each epoch has
+ceil((N_short + 3 N_long)/(4W)) updates. The scheduler horizon is computed
+from the selected training pool, effective update group and configured epoch
+count. The default LR decays linearly from 1e-4 to 1e-5 over five epochs;
+`--learning-rate`, `--min-learning-rate`, `--epochs`, the pool limits and
+batch controls therefore define a new horizon together. Resume verifies the
+saved cursor and scheduler against that configuration.
 
 Every 5,000 global training examples, the first completed update crossing
 the threshold writes `sample_NNNNNNNNN.safetensors` and a matching `.pt`.

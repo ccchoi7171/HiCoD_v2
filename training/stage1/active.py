@@ -177,7 +177,12 @@ def read_draw(sample: Sample, cfg: dict, *, epoch: int, repeat: int) -> Decoded:
     base_seed = f"{cfg['seed']}/{epoch}/{sample.subset}/{sample.id}"
     seed = f"{base_seed}/{repeat}"
     long = sample.subset == "longvideos"
-    meta = sample_draw_mask(base_seed, repeat, cfg["spatial_mask"], distinct_repeats=long and epoch >= 0)
+    if cfg.get("overfit_manifest") and epoch >= 0:
+        from training.overfit import training_mask
+
+        meta = training_mask(sample, cfg, epoch=epoch, repeat=repeat)
+    else:
+        meta = sample_draw_mask(base_seed, repeat, cfg["spatial_mask"], distinct_repeats=long and epoch >= 0)
     meta["sample_id"] = sample.id
     gt, frames, valid = _read_gt(sample)
     k, minimum = cfg["active_count"], cfg["long_min_stride"]
@@ -214,6 +219,7 @@ def read_draw(sample: Sample, cfg: dict, *, epoch: int, repeat: int) -> Decoded:
         "area": meta["actual_generation_ratio"],
         "target_area": meta["target_generation_ratio"],
         "dropped": drop,
+        "decoded_rgb_frames": meta.get("decoded_frames", 0),
     }
     info.update(read_s=read - tick, decode_s=decoded - read, rgb_ranges=meta["rgb_ranges"])
     return Decoded(selected, features, crops, meta, seed, info)
@@ -252,6 +258,7 @@ def prepare(
         info.update(
             vae_s=encoded - tick,
             conditioning_s=timestamp(model.device, profile) - encoded,
+            vae_input_frames=meta["vae_input_frames"],
         )
     return Example(bank, info["ids"], gt, noise, text, draw.seed, info)
 

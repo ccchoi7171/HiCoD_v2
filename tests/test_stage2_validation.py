@@ -43,12 +43,19 @@ class ValidationTest(unittest.TestCase):
     def test_cases_for_is_one_schedule_independent_fixed_draw(self) -> None:
         cfg = {
             "seed": 1729,
-            "sampling": {"active_count": 16, "short_per_long": 0.25, "insertion_probability": 0.2},
+            "sampling": {
+                "active_count": 16,
+                "short_per_long": 0.25,
+                "insertion_probability": 0.2,
+            },
         }
         sample = SimpleNamespace()
         sentinel = object()
         with (
-            patch("training.stage2.validation.descriptor", return_value=("longvideos/x", 200, "long")),
+            patch(
+                "training.stage2.validation.descriptor",
+                return_value=("longvideos/x", 200, "long"),
+            ),
             patch("training.stage2.validation.plan_sample", return_value=sentinel) as planned,
         ):
             self.assertEqual(cases_for(sample, cfg, validation=True), [sentinel])
@@ -56,7 +63,9 @@ class ValidationTest(unittest.TestCase):
         self.assertEqual(args[:3], ("longvideos/x", 200, "long"))
         self.assertEqual(kwargs, {"seed": 1729, "epoch": -1})
 
-    def test_resume_validation_membership_is_exact_unless_explicitly_partial(self) -> None:
+    def test_resume_validation_membership_is_exact_unless_explicitly_partial(
+        self,
+    ) -> None:
         class Sample:
             def __init__(self, identifier):
                 self.subset = "121f"
@@ -95,14 +104,21 @@ class ValidationTest(unittest.TestCase):
 
         cfg["resume"] = "outputs/stage2/last.safetensors"
         with (
-            patch("training.stage2.validation.project_path", return_value=SimpleNamespace()),
+            patch(
+                "training.stage2.validation.project_path",
+                return_value=SimpleNamespace(),
+            ),
             patch("training.stage2.validation.safe_open", return_value=Open()),
         ):
             validation_spec(cfg, samples[:1], partial=True)
             with self.assertRaisesRegex(ValueError, "Different validation"):
                 validation_spec(cfg, samples[:1])
             with (
-                patch.dict("training.stage2.validation.SCORE_WEIGHTS", {"short": 0.5, "long": 0.5}, clear=True),
+                patch.dict(
+                    "training.stage2.validation.SCORE_WEIGHTS",
+                    {"short": 0.5, "long": 0.5},
+                    clear=True,
+                ),
                 self.assertRaisesRegex(ValueError, "Different validation"),
             ):
                 validation_spec(cfg, samples[:1], partial=True)
@@ -113,7 +129,14 @@ class ValidationTest(unittest.TestCase):
         window = SimpleNamespace(generation_mask=mask)
         target = torch.zeros(1, 32, 1)
         velocity = torch.arange(32, dtype=torch.float32).reshape(1, 32, 1)
-        example = Example(cast(JointInput, window), target, torch.empty(0), torch.empty(0), cast(Stage2Plan, plan), {})
+        example = Example(
+            cast(JointInput, window),
+            target,
+            torch.empty(0),
+            torch.empty(0),
+            cast(Stage2Plan, plan),
+            {},
+        )
         result = _metrics(example, velocity)
         self.assertEqual(result["new_frames"], 8)
         self.assertEqual(result["existing_frames"], 8)
@@ -137,10 +160,18 @@ class ValidationTest(unittest.TestCase):
         window = SimpleNamespace(memory=memory, generation_mask=torch.ones(1, 2, dtype=torch.bool))
         plan = SimpleNamespace(ids=(0, 1), new=(False, True))
         example = Example(
-            cast(JointInput, window), torch.zeros(1, 2, 1), torch.empty(0), torch.empty(0), cast(Stage2Plan, plan), {}
+            cast(JointInput, window),
+            torch.zeros(1, 2, 1),
+            torch.empty(0),
+            torch.empty(0),
+            cast(Stage2Plan, plan),
+            {},
         )
         model = SimpleNamespace(device=torch.device("cpu"))
-        cfg = {"utility": {"enabled": True, "loss_weight": 1.0}, "hierarchical": {"prompt_sigma": 0.5}}
+        cfg = {
+            "utility": {"enabled": True, "loss_weight": 1.0},
+            "hierarchical": {"prompt_sigma": 0.5},
+        }
         aux = _aux()
         seen = []
 
@@ -161,7 +192,9 @@ class ValidationTest(unittest.TestCase):
             self.assertIsNone(example.info["losses"]["utility_target_mse"])
         self.assertEqual(seen, ["joint", "revision"])
 
-    def test_evaluate_runs_one_revision_draw_per_original_and_restores_rng(self) -> None:
+    def test_evaluate_runs_one_revision_draw_per_original_and_restores_rng(
+        self,
+    ) -> None:
         samples = [SimpleNamespace(id="short"), SimpleNamespace(id="long")]
         plans = [
             SimpleNamespace(seed=11, source="short"),
@@ -232,7 +265,9 @@ class ValidationTest(unittest.TestCase):
         self.assertEqual(sum(value["frames"] for value in result["by_noise"].values()), 8)
         self.assertEqual([row["losses"]["loss_fm"] for row in result["samples"]], [1.0, 3.0])
 
-    def test_partial_validation_keeps_video_metrics_without_a_weighted_score(self) -> None:
+    def test_partial_validation_keeps_video_metrics_without_a_weighted_score(
+        self,
+    ) -> None:
         model = SimpleNamespace(device=torch.device("cpu"), training=False)
         model.eval = lambda: None
         model.train = lambda mode=True: None
@@ -240,12 +275,21 @@ class ValidationTest(unittest.TestCase):
         plan = SimpleNamespace(seed=11, source="short")
 
         def prepare(*_args, **_kwargs):
-            info = {"source": "short", "stride": 1, "sigmas": (0.1,) * 16, "id": "short"}
+            info = {
+                "source": "short",
+                "stride": 1,
+                "sigmas": (0.1,) * 16,
+                "id": "short",
+            }
             return SimpleNamespace(info=info, plan=plan)
 
         def prediction(_model, ex, _cfg, **_kwargs):
             ex.info.update(
-                losses={"loss_train": 1.5, "loss_fm": 1.5, "surrogate_weighted_u2": 0.0},
+                losses={
+                    "loss_train": 1.5,
+                    "loss_fm": 1.5,
+                    "surrogate_weighted_u2": 0.0,
+                },
                 frame_fm=[1.5] * 16,
                 new_frames=8,
                 existing_frames=8,
@@ -264,6 +308,54 @@ class ValidationTest(unittest.TestCase):
         self.assertIsNone(result["score"])
         self.assertEqual(result["fm"], 1.5)
         self.assertEqual(result["samples"][0]["id"], "short")
+
+    def test_overfit_validation_uses_short_mean_as_its_complete_score(self) -> None:
+        model = SimpleNamespace(device=torch.device("cpu"), training=False)
+        model.eval = lambda: None
+        model.train = lambda mode=True: None
+        samples = [SimpleNamespace(id=str(index)) for index in range(3)]
+        plan = SimpleNamespace(seed=11, source="short")
+
+        def prepare(*_args, **_kwargs):
+            info = {
+                "source": "short",
+                "stride": 1,
+                "sigmas": (0.1,) * 16,
+                "id": "short",
+            }
+            return SimpleNamespace(info=info, plan=plan)
+
+        values = iter((1.0, 2.0, 3.0))
+
+        def prediction(_model, ex, _cfg, **_kwargs):
+            value = next(values)
+            ex.info.update(
+                losses={
+                    "loss_train": value,
+                    "loss_fm": value,
+                    "surrogate_weighted_u2": 0.0,
+                },
+                frame_fm=[value] * 16,
+                new_frames=8,
+                existing_frames=8,
+                new_fm=value,
+                existing_fm=value,
+            )
+            return torch.tensor(value), torch.empty(0), None
+
+        with (
+            patch("training.stage2.validation.cases_for", return_value=[plan]),
+            patch("training.stage2.validation.read_draw", return_value=object()),
+            patch("training.stage2.validation.prepare", side_effect=prepare),
+            patch("training.stage2.validation._prediction", side_effect=prediction),
+        ):
+            result = evaluate(
+                model,
+                samples,
+                {"seed": 7, "overfit_manifest": "outputs/x/manifest.json"},
+            )
+        self.assertEqual(result["score"], 2.0)
+        self.assertEqual(result["score_weights"], {"short": 1.0, "long": 0.0})
 
     def test_gradient_diagnostic_measures_at_revision_bias(self) -> None:
         aux = _aux()

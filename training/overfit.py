@@ -1,11 +1,11 @@
-"""Prepare and run the isolated 80-Short/20-Long memorization experiment."""
+"""Prepare and run the isolated 75-Short/25-Long memorization experiment."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
-import shutil
+from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 
@@ -13,16 +13,10 @@ import yaml
 
 from models.ltx import project_path
 from training.stage1.index import Sample, build_index
-from training.stage2.sampling import SamplerConfig, epoch_counts
 
-COUNTS = {"121f": 80, "longvideos": 20}
-DEFAULT = "outputs/overfit100"
-PATHS = {
-    "videos": "dataset/videos",
-    "captions": "dataset/captions",
-    "latents": "cache/videos",
-    "conditions": "cache/captions",
-}
+COUNTS = {"121f": 75, "longvideos": 25}
+VALIDATION_COUNT = 3
+DEFAULT = "outputs/overfit75_25"
 
 
 def _experiment(value: str) -> Path:
@@ -54,23 +48,42 @@ def select_originals(samples: list[Sample], seed: int) -> list[Sample]:
     return selected
 
 
-def _config(stage: str, root: str) -> dict:
+def validation_seed(sample: Sample, cfg: dict) -> str:
+    return f"{cfg['seed']}/-1/{sample.subset}/{sample.id}/0"
+
+
+def training_mask(sample: Sample, cfg: dict, *, epoch: int, repeat: int = 0) -> dict:
+    """Replay the per-original sequence so prefetch and resume cannot repeat a crop."""
+    from training.stage1.sampling import sample_draw_mask
+
+    repeats = cfg["long_repeats"] if cfg["stage"] == "stage1" and sample.subset == "longvideos" else 1
+    if epoch < 0 or not 0 <= repeat < repeats:
+        raise ValueError("Invalid training mask visit")
+    seed = f"{cfg['seed']}/{cfg['stage']}/{sample.subset}/{sample.id}"
+    return sample_draw_mask(seed, epoch * repeats + repeat, cfg["spatial_mask"], distinct_repeats=True)
+
+
+def _config(stage: str, root: str, manifest: str) -> dict:
     cfg = yaml.safe_load(project_path(f"configs/{stage}.yaml").read_text())
-    cfg["output_dir"] = f"{root}/{stage}"
-    cfg["resume"] = None
+    cfg.update(
+        output_dir=f"{root}/{stage}",
+        overfit_manifest=manifest,
+        render_validation=True,
+        epochs=10,
+        log_every=1,
+        validation_limit=VALIDATION_COUNT,
+        validate_every_epochs=1,
+    )
     cfg["data"].update(
-        {key: f"{root}/{suffix}" for key, suffix in PATHS.items()},
         expected=COUNTS,
-        manifest=None,
+        manifest=manifest,
         groups=None,
+        validation_fraction=0.0,
         validation_ids=None,
         test_ids=None,
-        staging_root=f"{root}/cache/staging",
-        validation_fraction=0.0,
     )
     if stage == "stage2":
         cfg["stage1_adapter"] = f"{root}/stage1/best.safetensors"
-        # Use all 100 train originals in the dedicated memorization run.
         cfg["sampling"]["short_per_long"] = COUNTS["121f"] / COUNTS["longvideos"]
     return cfg
 
@@ -86,121 +99,134 @@ def prepare(value: str = DEFAULT) -> dict:
 
 def _prepare(experiment: Path, selected: list[Sample], production_fingerprint: str) -> dict:
     root = experiment.relative_to(project_path(".")).as_posix()
-    if experiment != _experiment(root) or any(s.split != "train" for s in selected):
-        raise ValueError("Only production train originals may enter the isolated experiment")
-    experiment.mkdir(parents=True, exist_ok=False)
-    configs = experiment / "configs"
-    configs.mkdir()
+    if (
+        experiment != _experiment(root)
+        or any(s.split != "train" for s in selected)
+        or Counter(s.subset for s in selected) != COUNTS
+        or len({s.group for s in selected}) != len(selected)
+    ):
+        raise ValueError("Expected distinct training groups from the production split")
+    held = [s for s in selected if s.subset == "121f"][:VALIDATION_COUNT]
+    rows = []
     for s in selected:
         s.assert_unchanged()
-        for role, source in zip(PATHS, (s.video, s.caption, s.latent, s.condition), strict=True):
-            destination = experiment / PATHS[role] / s.subset / source.name
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            with source.open("rb") as src, destination.open("xb") as dst:
-                shutil.copyfileobj(src, dst, length=4 * 1024 * 1024)
-            if destination.stat().st_size != source.stat().st_size:
-                raise OSError(f"Incomplete overfit copy of {s.id}")
-        s.assert_unchanged()
+        rows.append(
+            {
+                "subset": s.subset,
+                "id": s.id,
+                "group": s.group,
+                "source": s.source,
+                "num_frames": s.frames,
+                "validation": s in held,
+                "snapshot": s.snapshot(),
+            }
+        )
+    payload = "".join(json.dumps(row, sort_keys=True) + "\n" for row in rows).encode()
+    name = f"manifest-{hashlib.sha256(payload).hexdigest()}.jsonl"
+    experiment.mkdir(parents=True, exist_ok=False)
+    (experiment / name).write_bytes(payload)
+    (experiment / "configs").mkdir()
     for stage in ("stage1", "stage2"):
-        (configs / f"{stage}.yaml").write_text(yaml.safe_dump(_config(stage, root), sort_keys=False))
-    samples, report = build_index(_config("stage1", root))
-    if {x.group for x in samples} != {x.group for x in selected} or len(samples) != len(selected):
-        raise ValueError("The copied dataset does not match the selected production groups")
-    catalog = {
-        "production_fingerprint": production_fingerprint,
-        "fingerprint": report["fingerprint"],
-        "members": report["members"],
-    }
-    (experiment / "selection.json").write_text(json.dumps(catalog, indent=2))
-    return check(root)
+        cfg = _config(stage, root, f"{root}/{name}")
+        (experiment / f"configs/{stage}.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
+    result = check(root)
+    result["production_fingerprint"] = production_fingerprint
+    (experiment / "selection.json").write_text(json.dumps(result, indent=2))
+    return result
 
 
-def _load(value: str, stage: str):
-    directory = _experiment(value)
-    root = directory.relative_to(project_path(".")).as_posix()
-    cfg = yaml.safe_load((directory / f"configs/{stage}.yaml").read_text())
-    expected = _config(stage, root)
-    for key in ("stage", "output_dir", "data", "stage1_adapter", "resume"):
-        if cfg.get(key) != expected.get(key):
-            raise ValueError(f"Invalid isolated experiment {key}")
-    for path in [cfg["output_dir"], *[cfg["data"][key] for key in PATHS]]:
-        if not project_path(path).is_relative_to(directory):
-            raise ValueError("Overfit path leaves its experiment")
-    catalog = json.loads((directory / "selection.json").read_text())
-    samples, report = build_index(cfg)
+def experiment_index(cfg: dict) -> tuple[list[Sample], dict]:
+    """Resolve just the frozen train quartets. Only this path reuses training identities for evaluation."""
+    path = project_path(cfg["overfit_manifest"])
+    root = path.parent.relative_to(project_path(".")).as_posix()
+    directory = _experiment(root)
+    stage = cfg["stage"]
     if (
-        report["fingerprint"] != catalog["fingerprint"]
-        or report["members"] != catalog["members"]
-        or report["groups"] != sum(COUNTS.values())
-        or any(s.split != "train" for s in samples)
+        project_path(cfg["output_dir"]) != directory / stage
+        or cfg["data"] != _config(stage, root, cfg["overfit_manifest"])["data"]
+        or cfg.get("short_limit")
+        or cfg.get("long_limit")
+        or cfg["validation_limit"] != VALIDATION_COUNT
     ):
-        raise ValueError("Overfit dataset, source groups or membership changed after preparation")
-    # Reuse training originals for a fixed memorization metric only in this explicit entry point.
-    report["overfit_validation_reuses_train"] = True
-    return cfg, ([*samples, *(replace(s, split="validation") for s in samples)], report)
+        raise ValueError("Do not redirect or subset the fixed overfit experiment")
+    if cfg.get("resume") and project_path(cfg["resume"]).parent != directory / stage:
+        raise ValueError("Resume must belong to this experiment and stage")
+    if cfg.get("stage1_adapter") and project_path(cfg["stage1_adapter"]) != directory / "stage1/best.safetensors":
+        raise ValueError("Use this experiment's Stage 1 Best")
+    payload = path.read_bytes()
+    if path.name != f"manifest-{hashlib.sha256(payload).hexdigest()}.jsonl":
+        raise ValueError("The experiment manifest has changed")
+    rows = [json.loads(line) for line in payload.splitlines()]
+    keys = [f"{r['subset']}/{r['id']}" for r in rows]
+    samples, report = build_index(cfg, partial=True, selected=keys)
+    by_key = {f"{s.subset}/{s.id}": s for s in samples}
+    if (
+        report["problems"]
+        or len(samples) != sum(COUNTS.values())
+        or report["groups"] != len(samples)
+        or any(s.split != "train" for s in samples)
+        or Counter(s.subset for s in samples) != COUNTS
+    ):
+        raise ValueError("Incomplete training roster in the overfit manifest")
+    validation = []
+    for key, row in zip(keys, rows, strict=True):
+        sample = by_key[key]
+        if [list(stamp) for stamp in sample.snapshot()] != row["snapshot"]:
+            raise ValueError(f"Overfit files changed after preparation for {key}")
+        if row["validation"]:
+            validation.append(replace(sample, split="validation"))
+    if len(validation) != VALIDATION_COUNT or any(s.subset != "121f" for s in validation):
+        raise ValueError("Expected the fixed Short validation subset")
+    report.update(partial=False, overfit_validation_reuses_train=True, overfit_validation=[s.id for s in validation])
+    return [*samples, *validation], report
 
 
 def check(value: str = DEFAULT) -> dict:
-    one, (_, report) = _load(value, "stage1")
-    two, _ = _load(value, "stage2")
-    long, short = epoch_counts(COUNTS["longvideos"], COUNTS["121f"], SamplerConfig.from_dict(two["sampling"]))
+    directory = _experiment(value)
+    configs = [yaml.safe_load((directory / f"configs/{stage}.yaml").read_text()) for stage in ("stage1", "stage2")]
+    one, two = configs
+    if any(project_path(cfg["overfit_manifest"]).parent != directory for cfg in configs):
+        raise ValueError("Experiment points at a foreign manifest")
+    samples, report = experiment_index(one)
+    if experiment_index(two) != (samples, report) or any(one[k] != two[k] for k in ("seed", "spatial_mask", "lora")):
+        raise ValueError("Stage 1 and Stage 2 disagree on experiment inputs")
     return {
         "experiment": value,
-        "counts": COUNTS,
-        "groups": report["groups"],
+        "manifest": one["overfit_manifest"],
         "fingerprint": report["fingerprint"],
-        "stage1_samples_per_epoch": COUNTS["121f"] + one["long_repeats"] * COUNTS["longvideos"],
-        "stage2_samples_per_epoch": long + short,
-        "stage2_short_per_epoch": short,
-        "validation_reuses_train": True,
+        "counts": COUNTS,
+        "validation": report["overfit_validation"],
+        "train": [f"{s.subset}/{s.id}" for s in samples if s.split == "train"],
     }
-
-
-def run_stage(value: str, stage: str, *, dry_run: bool, validate: bool, epochs: int | None, resume: str | None) -> None:
-    cfg, view = _load(value, stage)
-    if epochs is not None:
-        cfg["epochs"] = epochs
-    if resume:
-        if project_path(resume).parent != project_path(cfg["output_dir"]):
-            raise ValueError("Resume must belong to this experiment and stage")
-        cfg["resume"] = resume
-    if stage == "stage1":
-        from training.stage1.runner import run as stage1
-
-        stage1(cfg, dry_run=dry_run, validate=validate, _overfit_index=view)
-    else:
-        from training.stage2.runner import run as stage2
-
-        if resume:
-            cfg["stage1_adapter"] = None
-        elif project_path(cfg["stage1_adapter"]).parent != _experiment(value) / "stage1":
-            raise ValueError("Use the isolated Stage 1 Best")
-        stage2(cfg, dry_run=dry_run, validate=validate, _overfit_index=view)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("action", choices=("prepare", "check", "stage1", "stage2"))
     parser.add_argument("--experiment", default=DEFAULT)
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--dry-run", action="store_true")
-    mode.add_argument("--validate", action="store_true")
-    parser.add_argument("--epochs", type=int)
-    parser.add_argument("--resume")
-    args = parser.parse_args()
+    args, extra = parser.parse_known_args()
     if args.action in ("prepare", "check"):
-        if args.dry_run or args.validate or args.epochs is not None or args.resume is not None:
+        if extra:
             parser.error("prepare and check only accept --experiment")
-        result = prepare(args.experiment) if args.action == "prepare" else check(args.experiment)
-        print(json.dumps(result, indent=2))
+        print(json.dumps(prepare(args.experiment) if args.action == "prepare" else check(args.experiment), indent=2))
     else:
-        run_stage(
-            args.experiment,
-            args.action,
-            dry_run=args.dry_run,
-            validate=args.validate,
-            epochs=args.epochs,
-            resume=args.resume,
+        import os
+        import sys
+
+        root = _experiment(args.experiment).relative_to(project_path(".")).as_posix()
+        if any(s.split("=")[0] in ("--stage", "--config") for s in extra):
+            parser.error("The experiment chooses its own stage and config")
+        os.execv(
+            sys.executable,
+            [
+                sys.executable,
+                str(project_path("train.py")),
+                "--stage",
+                args.action,
+                "--config",
+                f"{root}/configs/{args.action}.yaml",
+                *extra,
+            ],
         )
 
 

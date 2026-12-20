@@ -29,6 +29,10 @@ def test_capture_recovers_unscaled_target_and_excludes_invalid_values() -> None:
     target = result["supervision_abs_target"]
     assert target["count"] == 2
     assert target["min"] == 2.0 and target["max"] == 3.0
+    assert result["prediction_mse"] == (3.25**2 + 2.5**2) / 2
+    assert result["zero_prediction_mse"] == 6.5
+    assert result["sign_agreement"] == 0.0
+    assert result["prediction_target_cosine"] < 0
     assert result["utility_output"]["min"] == -0.5
     torch.testing.assert_close(
         torch.tensor(result["attention_bias"]["max"]), torch.tensor(0.25).tanh(), rtol=0, atol=1e-7
@@ -47,6 +51,8 @@ def test_capture_aggregates_calls_and_zero_initialization_is_explicit() -> None:
     result = capture.result()
     assert result["utility_output"]["count"] == 4
     assert result["utility_output"]["rms"] == 0.0
+    assert result["prediction_target_cosine"] is None
+    assert result["prediction_mse"] == result["zero_prediction_mse"]
     assert result["attention_bias"]["rms"] == 0.0
     assert result["supervision_abs_target"]["min"] == 1.0
     assert result["supervision_abs_target"]["max"] == 2.0

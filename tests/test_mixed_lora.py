@@ -28,6 +28,19 @@ from training.trainer import resume, save_checkpoint
 
 ROOT = Path(__file__).resolve().parents[1]
 LORA = {"rank": 128, "alpha": 128, "dropout": 0.0, "ffn_rank": 64, "ffn_alpha": 64}
+CUSTOM_LORA = {
+    "rank": 48,
+    "alpha": 24,
+    "dropout": 0.1,
+    "self_rank": 32,
+    "self_alpha": 16,
+    "cross_rank": 40,
+    "cross_alpha": 20,
+    "adaln_rank": 24,
+    "adaln_alpha": 12,
+    "ffn_rank": 16,
+    "ffn_alpha": 8,
+}
 UTILITY = {
     "enabled": True,
     "blocks": [0],
@@ -170,6 +183,18 @@ class MixedVideoLoRATest(unittest.TestCase):
                 layer = base.get_submodule(name)
                 wanted = 64 if name.endswith(FFN) else 128
                 self.assertEqual((layer.r["default"], layer.lora_alpha["default"]), (wanted, wanted))
+
+    def test_custom_rank_and_alpha_overrides_apply_to_each_module_family(self) -> None:
+        with _runtime(self.root):
+            model = ltx.LTXVideo("configs/base.yaml", device="cpu", precision="fp32", lora=CUSTOM_LORA)
+            base = model.load_transformer(train_lora=True).get_base_model()
+            expected = {"attn1": (32, 16), "attn2": (40, 20), "adaln_single": (24, 12), "ff": (16, 8)}
+            for name, module in base.named_modules():
+                if hasattr(module, "lora_A"):
+                    group = next(key for key in expected if f".{key}." in f".{name}.")
+                    self.assertEqual((module.r["default"], module.lora_alpha["default"]), expected[group])
+            encoded = model.strategy_config.lora.model_dump_json()
+            self.assertEqual(read_adapter_lora(encoded), MixedVideoLoRA.from_settings(CUSTOM_LORA))
 
     def test_keeps_non_adapter_backbone_and_excluded_conditioning_frozen(self) -> None:
         with _runtime(self.root):

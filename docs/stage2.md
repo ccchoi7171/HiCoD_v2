@@ -123,9 +123,13 @@ Older scalar adapters remain usable for inference.
 ### Training
 
 Use a single process on one GPU. Each forward processes one video in BF16.
-Accumulate four, averaging the actual size of the final partial group. AdamW
-uses constant rates of 1e−5 for LoRA and 1e−4 for Utility, weight decay 0.01 and
-a shared gradient norm cap of 1. The maximum is five epochs. HiCoD validates
+The default serial batch is one; accumulate four and average the actual size
+of the final partial group. AdamW uses 1e−5 for LoRA and 1e−4 for Utility,
+weight decay 0.01 and a shared gradient norm cap of 1. With the default
+`final_learning_rate: null`, both rates are constant. A numeric
+`--min-learning-rate` linearly decays only the LoRA group over the configured
+total optimizer updates; the Utility rate remains constant. The production
+default is five epochs; the isolated overfit config uses ten. HiCoD validates
 the Stage 1 targets, default rank and alpha, and both FFN overrides.
 
 On the first optimizer update, `utility_first_update` records the predictor
@@ -140,6 +144,15 @@ Assess the numerical effect on attention separately with matched Q/K/V.
 python train.py --stage stage2 --config configs/stage2.yaml \
   --stage1-adapter outputs/stage1/best.safetensors
 ```
+
+CLI values override the loaded YAML only when supplied. The common controls
+and their pool, validation and scheduler semantics are listed in
+[Shared command-line overrides](training.md#shared-command-line-overrides).
+Use `--short-per-long` for the Stage 2 sampling ratio and
+`--utility-learning-rate` for the separate Utility optimizer group. Do not
+combine `--resume` with `--stage1-adapter`; resume restores the Stage 2 LoRA,
+Utility, optimizer and scheduler state and does not accept a second
+initialization source.
 
 ### Checkpoints and resume
 
