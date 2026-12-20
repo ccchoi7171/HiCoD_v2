@@ -86,6 +86,9 @@ def denoise_joint(
     if len(prompts) != 1 + int(guider.do_unconditional_generation()):
         raise ValueError("Expected one positive context and a negative context only for CFG")
     count = bank.num_frames
+    # Older adapters were fitted with separate clocks for Memory and Active edges.
+    spec = getattr(model, "stage2_spec", None)
+    local_time = spec is None or spec["version"] >= 3
     device = generator.device
     first = initial_depth(count, config.max_active_frames)
     interval, steps = config.insertion_interval, config.denoising_steps
@@ -123,14 +126,21 @@ def denoise_joint(
         sigmas = linear_sigmas(start_step, end_step, birth_depths, interval, steps)
         for step in range(start_step, stop_step):
             next_sigmas = linear_sigmas(step + 1, end_step, birth_depths, interval, steps)
-            full = prepare_joint_input(model, bank, active, ids, sigmas)
+            full = prepare_joint_input(model, bank, active, ids, sigmas, local_time=local_time)
             accumulated = state.new_zeros((k, cells, channels))
             for start, stop, weight, memory in windows:
                 window = (
                     full
                     if memory is None and stop - start == k
                     else prepare_joint_input(
-                        model, bank, active[:, :, start:stop], ids[start:stop], sigmas[start:stop], memory
+                        model,
+                        bank,
+                        active[:, :, start:stop],
+                        ids[start:stop],
+                        sigmas[start:stop],
+                        memory,
+                        local_time=local_time,
+                        time_stride=stride,
                     )
                 )
                 predictions = [

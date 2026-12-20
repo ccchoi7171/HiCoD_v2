@@ -53,7 +53,9 @@ def _toy_features(
     key = torch.tanh(source @ k_proj)
     value = torch.cos(source @ v_proj)
     pair = torch.tanh(query[:, None, :] + key[None, :, :])
-    utility_per_key = pair @ predictor
+    # Predictor features are observations of the DiT state, not an auxiliary
+    # gradient route into the shared/LoRA feature producer.
+    utility_per_key = pair.detach() @ predictor
     return hidden, query, value, utility_per_key.squeeze(-1)
 
 
@@ -126,7 +128,8 @@ def _explicit_and_surrogate(seed: int, *, target_scale: float = 1.0, force_empty
         utility[:, group] = utility_keys[:, key_groups == group].mean(-1)
     if seed % 5 == 0:
         utility = utility * 0.0
-    b0 = torch.zeros_like(utility, requires_grad=True)
+    beta = 0.37
+    b0 = torch.where(valid, beta * utility.detach().tanh(), 0.0).requires_grad_()
     fm = _toy_fm(explicit_params, hidden, query, value, source, key_groups, allowed, b0, target)
     g = torch.autograd.grad(fm, b0, retain_graph=True)[0].detach()
     count = valid.sum()
@@ -148,9 +151,9 @@ def _explicit_and_surrogate(seed: int, *, target_scale: float = 1.0, force_empty
     bias, weighted_u2 = utility_bias(
         utility2,
         valid,
-        mode="measurement",
+        mode="joint",
         loss_weight=loss_weight,
-        beta=0.37,
+        beta=beta,
         target_scale=target_scale,
     )
     fm2 = _toy_fm(surrogate_params, hidden2, query2, value2, source, key_groups, allowed, bias, target)
@@ -163,7 +166,7 @@ def test_fixed_hand_example_matches_explicit_mse_gradient() -> None:
     valid = torch.tensor([[True, True]])
     loss_weight, target_scale = 0.8, 1.3
     bias, penalty = utility_bias(
-        utility, valid, mode="measurement", loss_weight=loss_weight, beta=99.0, target_scale=target_scale
+        utility, valid, mode="joint", loss_weight=loss_weight, beta=0.7, target_scale=target_scale
     )
     # Hand objective L_FM(b) = 2*b0 - 3*b1; therefore g = [2, -3].
     loss = 2.0 * bias[0, 0] - 3.0 * bias[0, 1] + penalty
@@ -171,7 +174,7 @@ def test_fixed_hand_example_matches_explicit_mse_gradient() -> None:
     g = torch.tensor([[2.0, -3.0]], dtype=torch.float64)
     expected = (2.0 * loss_weight / 2.0) * (utility.detach() + target_scale * g)
     error = _close(actual, expected, atol=FP64_ATOL, rtol=FP64_RTOL)
-    assert torch.equal(bias, torch.zeros_like(bias))
+    _close(bias, 0.7 * utility.detach().tanh(), atol=0, rtol=0)
     RESULTS["cases"]["fixed_hand"] = {"max_gradient_error": error, "gradient": actual.tolist()}
 
 
@@ -290,13 +293,11 @@ def test_softmax_gauge_gradient_and_forbidden_keys_obey_invariants() -> None:
 def test_utility_modes_masks_counts_dtypes_and_degenerate_controls() -> None:
     valid = torch.tensor([[True, False], [True, True]])
     u64 = torch.tensor([[0.3, 99.0], [-0.2, 0.7]], dtype=torch.float64, requires_grad=True)
-    measurement, penalty = utility_bias(
-        u64, valid, mode="measurement", loss_weight=0.6, beta=0.0, count=torch.tensor(6)
-    )
-    assert measurement.dtype == penalty.dtype == torch.float64
-    assert torch.equal(measurement, torch.zeros_like(measurement))
+    joint, penalty = utility_bias(u64, valid, mode="joint", loss_weight=0.6, beta=0.4, count=torch.tensor(6))
+    assert joint.dtype == penalty.dtype == torch.float64
+    _close(joint, torch.where(valid, 0.4 * u64.detach().tanh(), 0.0), atol=0, rtol=0)
     assert math.isclose(penalty.item(), 0.6 * (0.3**2 + (-0.2) ** 2 + 0.7**2) / 6, abs_tol=1e-15)
-    assert measurement[0, 1].item() == 0
+    assert joint[0, 1].item() == 0
 
     revision, no_penalty = utility_bias(u64, valid, mode="revision", loss_weight=123.0, beta=0.4)
     expected = torch.where(valid, 0.4 * torch.tanh(u64), torch.zeros_like(u64))
@@ -305,14 +306,15 @@ def test_utility_modes_masks_counts_dtypes_and_degenerate_controls() -> None:
     zero_beta, _ = utility_bias(u64, valid, mode="revision", loss_weight=1.0, beta=0.0)
     assert torch.equal(zero_beta, torch.zeros_like(zero_beta))
 
-    empty, empty_penalty = utility_bias(u64, torch.zeros_like(valid), mode="measurement", loss_weight=1.0, beta=1.0)
+    empty, empty_penalty = utility_bias(u64, torch.zeros_like(valid), mode="joint", loss_weight=1.0, beta=1.0)
     assert torch.equal(empty, torch.zeros_like(empty)) and empty_penalty.item() == 0
-    zero_lambda, zero_lambda_penalty = utility_bias(u64, valid, mode="measurement", loss_weight=0.0, beta=1.0, count=3)
-    assert torch.equal(zero_lambda, torch.zeros_like(zero_lambda)) and zero_lambda_penalty.item() == 0
+    zero_lambda, zero_lambda_penalty = utility_bias(u64, valid, mode="joint", loss_weight=0.0, beta=1.0, count=3)
+    _close(zero_lambda, torch.where(valid, u64.detach().tanh(), 0.0), atol=0, rtol=0)
+    assert zero_lambda_penalty.item() == 0
     u16 = u64.detach().to(torch.bfloat16)
     b16, p16 = utility_bias(u16, valid, mode="revision", loss_weight=1.0, beta=0.4)
     assert b16.dtype == p16.dtype == torch.float32
-    RESULTS["cases"]["utility_controls"] = {"fp64": str(measurement.dtype), "bf16_output": str(b16.dtype)}
+    RESULTS["cases"]["utility_controls"] = {"fp64": str(joint.dtype), "bf16_output": str(b16.dtype)}
 
 
 def test_count_override_normalizes_multiple_blocks_as_one_objective() -> None:
@@ -321,8 +323,8 @@ def test_count_override_normalizes_multiple_blocks_as_one_objective() -> None:
     first_valid = torch.tensor([[True, False]])
     second_valid = torch.tensor([[True, True, True]])
     total_count = first_valid.sum() + second_valid.sum()
-    b1, p1 = utility_bias(first, first_valid, mode="measurement", loss_weight=0.9, beta=1.0, count=total_count)
-    b2, p2 = utility_bias(second, second_valid, mode="measurement", loss_weight=0.9, beta=1.0, count=total_count)
+    b1, p1 = utility_bias(first, first_valid, mode="joint", loss_weight=0.9, beta=1.0, count=total_count)
+    b2, p2 = utility_bias(second, second_valid, mode="joint", loss_weight=0.9, beta=1.0, count=total_count)
     g1 = torch.tensor([[0.8, 50.0]], dtype=torch.float64)
     g2 = torch.tensor([[-0.2, 0.5, -0.9]], dtype=torch.float64)
     actual = torch.autograd.grad((b1 * g1).sum() + (b2 * g2).sum() + p1 + p2, (first, second))
@@ -454,22 +456,23 @@ def test_revision_positive_group_bias_increases_relative_attention_mass() -> Non
     }
 
 
-def test_measurement_zero_bias_preserves_output_and_retains_utility_gradient() -> None:
+def test_joint_applies_revision_bias_and_retains_surrogate_utility_gradient() -> None:
     q, k, v, _, plan, heads = _attention_fixture(dtype=torch.float64)
     utility = torch.randn(
         (1, 4, 6), dtype=torch.float64, generator=torch.Generator().manual_seed(SEED), requires_grad=True
     )
     valid = torch.ones_like(utility, dtype=torch.bool) & plan.generation_mask[..., None]
-    bias, penalty = utility_bias(utility, valid, mode="measurement", loss_weight=0.4, beta=0.9)
-    measured = joint_attention(q, k, v, heads, replace(plan, group_bias=bias))
-    baseline = joint_attention(q, k, v, heads, replace(plan, group_bias=torch.zeros_like(bias)))
-    zero_bias_error = _close(measured, baseline, atol=1e-12, rtol=1e-12)
-    gradient = torch.autograd.grad(measured.square().mean() + penalty, utility)[0]
+    bias, penalty = utility_bias(utility, valid, mode="joint", loss_weight=0.4, beta=0.9)
+    revised = joint_attention(q, k, v, heads, replace(plan, group_bias=bias))
+    expected_bias = torch.where(valid, 0.9 * utility.detach().tanh(), 0.0)
+    expected = joint_attention(q, k, v, heads, replace(plan, group_bias=expected_bias))
+    forward_error = _close(revised, expected, atol=1e-12, rtol=1e-12)
+    gradient = torch.autograd.grad(revised.square().mean() + penalty, utility)[0]
     assert gradient[valid].abs().max() > 0
     assert gradient[~valid].count_nonzero() == 0
-    RESULTS["cases"]["measurement_path"] = {
+    RESULTS["cases"]["joint_path"] = {
         "utility_gradient_norm": float(gradient.norm()),
-        "zero_bias_output_max_error": zero_bias_error,
+        "revision_output_max_error": forward_error,
     }
 
 
@@ -555,9 +558,10 @@ def _run_standalone() -> int:
         except (AssertionError, RuntimeError, TypeError, ValueError) as error:  # pragma: no cover
             failures.append({"test": name, "type": type(error).__name__, "message": str(error)})
     RESULTS["tests"] = {"passed": len(tests) - len(failures), "failed": len(failures), "failures": failures}
-    report_dir = Path(os.environ.get("HICOD_UTILITY_MATH_REPORT", "/tmp/hicod-utility.aBdnVYHa/math"))
-    report_dir.mkdir(parents=True, exist_ok=True)
-    (report_dir / "results.json").write_text(json.dumps(RESULTS, indent=2, sort_keys=True) + "\n")
+    if destination := os.environ.get("HICOD_UTILITY_MATH_REPORT"):
+        report_dir = Path(destination)
+        report_dir.mkdir(parents=True, exist_ok=True)
+        (report_dir / "results.json").write_text(json.dumps(RESULTS, indent=2, sort_keys=True) + "\n")
     print(json.dumps(RESULTS, sort_keys=True, separators=(",", ":")))
     return int(bool(failures))
 

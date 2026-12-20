@@ -11,8 +11,8 @@ also supply observations from other times through shared memory.
 | --- | --- | --- |
 | Hierarchical video outpainting | [infer.py](infer.py) with `--pipeline hierarchical` | Inference pipeline |
 | LTX outpainting baseline | [infer.py](infer.py) or [train.py](train.py) | Inference and single-device LoRA training |
-| HiCoD Stage 1 | [train.py](train.py) with `--stage stage1` | Sparse Short + Long joint LoRA training and fixed validation |
-| HiCoD Stage 2 | [train.py](train.py) with `--stage stage2` | Schedule-aligned training, gradient-supervised reference utility and fixed validation |
+| HiCoD Stage 1 | [train.py](train.py) with `--stage stage1` | 16-Active Short + Long joint LoRA training and fixed validation |
+| HiCoD Stage 2 | [train.py](train.py) with `--stage stage2` | Joint mixed-noise training with gradient-supervised reference utility and fixed validation |
 
 ## Model setup
 
@@ -79,12 +79,15 @@ python train.py --stage stage1 --dry-run
 ```
 
 [Stage 2](docs/stage2.md) uses the same data and a trained Stage 1 adapter.
-Review the pilot values in [stage2.yaml](configs/stage2.yaml) before training.
+The [Stage 2 preset](configs/stage2.yaml) loads `outputs/stage1/best.safetensors` by default.
+Both stages adapt video attention and AdaLN at rank 128 and FFN at rank 64.
+The [isolated overfit experiment](docs/overfit.md) uses its own copies of 80 Short
+and 20 Long training clips, settings and output directories.
 
 ```bash
 python train.py --stage stage2 --check-data
 python train.py --stage stage2 --simulate 35000
-python train.py --stage stage2 --dry-run --stage1-adapter "${STAGE1_ADAPTER:?}"
+python train.py --stage stage2 --dry-run --stage1-adapter outputs/stage1/best.safetensors
 ```
 
 ## Code map
@@ -98,5 +101,5 @@ python train.py --stage stage2 --dry-run --stage1-adapter "${STAGE1_ADAPTER:?}"
 | [configs/](configs/) | Backbone and run settings |
 
 All media, weights and run paths are repository-relative. Keep test outputs and temporary
-experiments outside this repository. See the [migration notes](docs/architecture.md#migration)
+experiments in separate ignored directories under `outputs/`. See the [migration notes](docs/architecture.md#migration)
 for older imports and commands.

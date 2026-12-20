@@ -25,7 +25,9 @@ def load_adapter(
     """
     if (stage1_adapter is None) == (resume is None):
         raise ValueError("Choose exactly one Stage 1 adapter or Stage 2 resume checkpoint")
-    return model.load_transformer(train_lora=True, adapter_path=stage1_adapter if resume is None else resume)
+    return model.load_transformer(
+        train_lora=True, adapter_path=stage1_adapter if resume is None else resume, inherit_lora_rank=True
+    )
 
 
 def prepare_pair(

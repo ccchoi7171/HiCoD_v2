@@ -15,9 +15,10 @@ def main() -> None:
     parser.add_argument("--device")
     parser.add_argument("--precision", choices=("bf16", "fp32"))
     parser.add_argument("--learning-rate", type=float)
-    for key in ("gradient-accumulation-steps", "save-every", "seed"):
+    for key in ("gradient-accumulation-steps", "seed"):
         parser.add_argument("--" + key, type=int)
     baseline = parser.add_argument_group("baseline")
+    baseline.add_argument("--save-every", type=int, help="Optimizer steps between baseline saves")
     for key in ("checkpoint", "log", "validation-root"):
         baseline.add_argument("--" + key)
     baseline.add_argument("--dataset", choices=("121f", "longvideos"))
@@ -34,9 +35,10 @@ def main() -> None:
     joint.add_argument("--sample", action="append", metavar="SUBSET/ID", help="Limit partial verification to named IDs")
     joint.add_argument("--diagnose", action="store_true", help="Validation only, run one controlled comparison")
     joint.add_argument("--epochs", type=int)
-    joint.add_argument("--validation-limit", type=int, help="Maximum fixed originals per subset, 0 uses all")
+    joint.add_argument("--save-every-samples", type=int, help="Cumulative training samples between saves")
     joint.add_argument("--output-dir", help="Project-relative run directory")
     stage1 = parser.add_argument_group("Stage 1")
+    stage1.add_argument("--validation-limit", type=int, help="Maximum fixed originals per subset, 0 uses all")
     stage1.add_argument("--inference-steps", type=int, help="Validation only, run sparse Euler from pure noise")
     for key in ("active-count", "long-repeats", "long-min-stride"):
         stage1.add_argument("--" + key, type=int)
@@ -46,19 +48,8 @@ def main() -> None:
         choices=("zero", "shuffle", "summary", "full", "gradient", "perturb", "new_observed", "new_generated"),
         help="Select one --validate --diagnose control, keeping the normal prediction fixed",
     )
-    stage2.add_argument(
-        "--utility-mode",
-        choices=("measurement", "revision"),
-        help="Force one Utility mode for Stage 2 --dry-run only",
-    )
     stage2.add_argument("--stage1-adapter", help="Stage 1 .safetensors for a fresh Stage 2 run")
     stage2.add_argument("--allow-random-init", action="store_true", help="Verification only, initialize a fresh LoRA")
-    stage2.add_argument(
-        "--case",
-        action="append",
-        metavar="STEP:K[:WINDOW_INDEX:OFFSET]",
-        help="Stage 2 dry run only. Repeat for multiple probes. K can be full",
-    )
     args = vars(parser.parse_args())
     stage = args.pop("stage")
     default = "train" if stage == "baseline" else stage
@@ -101,12 +92,7 @@ def main() -> None:
             if not (flags["validate"] and flags["diagnose"]):
                 parser.error("--contrast requires --validate --diagnose")
             config["validation"]["contrast"] = contrast
-        flags["cases"] = args.pop("case")
         flags["allow_random_init"] = args.pop("allow_random_init")
-        utility_mode = args.pop("utility_mode")
-        if utility_mode and not flags["dry_run"]:
-            parser.error("--utility-mode requires --dry-run")
-        flags["utility_mode"] = utility_mode
     config.update({key: value for key, value in args.items() if value is not None})
     if stage == "stage1":
         run_stage1(config, **flags)

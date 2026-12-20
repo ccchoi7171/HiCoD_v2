@@ -130,18 +130,29 @@ The baseline CLI runs its own single-sigma objective.
 ### Stage 1
 
 Use [stage1.yaml](../configs/stage1.yaml) for dataset roots, the split,
-sampling and optimization. The [base preset](../configs/base.yaml) owns the
-backbone, rank-32 LoRA on self- and cross-attention Q/K/V/output projections,
-and gradient checkpointing. All paths are relative to the project root.
+sampling and optimization. The [base preset](../configs/base.yaml) supplies
+the frozen LTX-2.5 backbone and gradient checkpointing. Both HiCoD stages
+apply zero-dropout [mixed video LoRA](../models/lora.py).
+
+| Projection | Rank / alpha | Layers in the 22B video branch |
+| --- | --- | --- |
+| `attn1.{to_q,to_k,to_v,to_out.0}` | 128/128 | 192 |
+| `attn2.{to_q,to_k,to_v,to_out.0}` | 128/128 | 192 |
+| `adaln_single.linear` | 128/128 | 1 |
+| `ff.net.0.proj`, `ff.net.2` | 64/64 | 96 |
+
+The prompt AdaLN, timestep embedding MLP, scale-shift tables, original
+weights, VAE and text encoder stay frozen. Audio modules are excluded.
+All paths are relative to the project root. See also the
+[100-original overfit test](overfit.md).
 
 #### Preflight and splits
 
 ```bash
 python train.py --stage stage1 --config configs/stage1.yaml --check-data
 python train.py --stage stage1 --simulate 35000
-python train.py --stage stage1 --simulate 35000 --long-repeats 5 --active-count 4
 python train.py --stage stage1 --dry-run
-python train.py --stage stage1 --validate --validation-limit 1 --diagnose --inference-steps 2
+python train.py --stage stage1 --validate --validation-limit 1
 ```
 
 The first command inventories names and file status, then checks payloads for
@@ -149,7 +160,7 @@ up to five fixed samples per subset plus known Long length boundaries, an
 aligned example and a 2,880-frame example when available. The payload check
 tests GT, caption, condition, video metadata and the first decoded RGB frame.
 Training checks each selected item as it reads it. The simulator cycles
-through representative lengths, including the observed extremes. Both checks
+through representative lengths with 20 Short and 9 Long draws per cycle. Both checks
 run without model weights. A dry run checks one training sample per available
 subset by default, runs backward, clears gradients and exits without creating
 an optimizer. Verification does not write experiment files.
@@ -185,33 +196,36 @@ missing quartet can only be counted from the expected totals in that case.
 
 #### One draw
 
-1. The [runner](../training/stage1/runner.py) shuffles one draw per Short and
-   `long_repeats` per Long original. Every random stream depends on the seed,
-   epoch, subset, ID and repeat. The default uses K=2. For 2 ≤ K ≤ 16 and
-   T=1+floor((F−1)/8), sample a constant integer stride up to
-   floor((T−1)/(K−1)), then a uniform feasible start. Short uses uniform
-   strides. Long uses mass proportional to 1/stride from `long_min_stride`
-   (16 initially, 1 for full support). An empty preferred range falls back
-   to the full range and increments a counter. Repeats stratify the CDF.
-2. One mask spans all K frames. Each type targets a uniform 25–75% generated
-   area and rounds to the nearest feasible 32px grid area in that interval.
-   The inherited 64px four-sided minimum raises the attainable lower bound
-   to 30.56% for symmetric and 37.5% for asymmetric draws.
+1. The [runner](../training/stage1/runner.py) shuffles one draw per Short
+   and three per Long training clip each epoch. Each draw uses a deterministic
+   key containing seed, epoch, subset, ID and repeat. Short uses all 16
+   latents from a 121-frame clip. For Long, T = 1 + floor((F−1)/8).
+   Draw stride s in [2, floor((T−1)/15)] with mass proportional to 1/s.
+   The three repeats sample successive thirds of this CDF. Draw the start
+   uniformly in [0, T−1−15s] inclusive. An empty interval raises an error.
+2. One mask spans all 16 frames. For a Long clip, each repeat reconstructs
+   earlier boxes from the draw key and resamples collisions on the final
+   32px grid. This works in any execution order, including after resume.
+   Draw the generated area uniformly in 25–75% and round to a feasible area
+   within that range. The 64px four-sided minimum raises the attainable
+   lower bound to 30.56% for symmetric and 37.5% for asymmetric draws.
 3. [Active preparation](../training/stage1/active.py) memory-maps BF16 GT and
    gathers original latent IDs. It crops the observed RGB before frozen VAE
    encoding. Overlapping intervals share decoding. Disjoint intervals retain
    up to 27 preceding latent periods of causal history each. The encoder
    discards warm-up outputs and incomplete end groups. A 2,880-frame RGB
    clip contributes 360 latents through RGB frame 2,872, zero-based.
-4. The packed bank stores only the K observations. The active canvas keeps
-   the original box and L0 flags. Active RoPE uses time ranks, beginning at
-   one if L0 is absent. Physical stride is not a model input. Stage 1 adds
-   no external memory or reference map.
-5. One mode is drawn per sample. Independent (60%) draws one sigma per
-   active, Same (20%) shares one, Pure (20%) sets one uniformly chosen sigma
-   to 1 and draws the rest independently. Uniform draws are on the open
-   FP32 grid j/2²⁴. All epsilon elements are independent standard normals.
-   Pure models the insertion instant only.
+4. The packed bank holds only the 16 RGB observations. Source IDs select
+   the data. The Stage 1 DiT always receives local temporal ranks 0–15,
+   with the causal first-frame cell and keyframe flag at local zero.
+   No memory tokens, reference maps, correction modules or Utility losses
+   participate. Stage 2 v3 uses the same local time origin.
+5. The [sampler](../training/stage1/sampling.py) picks Mixed (80%) or Pure
+   insertion (20%) per sample. Both draw one FP32 time tau uniformly in
+   [0, 2) and 16 independent FP32 sigmas conditioned on that time, between
+   max(0, 1−tau) and min(1, 2−tau). Insertion chooses a uniform count from
+   1 to 16 and sets that many randomly selected distinct entries to 1.
+   Every epsilon element is an independent standard normal draw.
 6. On generated cells, `z = (1 − sigma) * GT + sigma * epsilon` and
    `target = epsilon − GT` use FP32. Observed cells take the RGB-derived
    encoding and timestep zero. A single joint forward uses a compact FP32
@@ -231,33 +245,43 @@ After the preflight passes, start a new run in an empty directory under
 
 ```bash
 python train.py --stage stage1 --config configs/stage1.yaml
-python train.py --stage stage1 --resume outputs/stage1/last.safetensors --epochs 5
-# Separate five-repeat comparison
-python train.py --stage stage1 --long-repeats 5 --output-dir outputs/stage1-r5
+python train.py --stage stage1 --resume outputs/stage1/last.safetensors
 ```
 
-Initial choices are one BF16 device, caption dropout 0.1, AdamW with constant
-learning rate 1e-4, weight decay 0.01, norm clipping 1.0, four microbatches
-per update and three epochs. A microbatch is one joint example. One CPU
-worker can load and decode the next draw during GPU work within a group.
-Set `cpu_prefetch: false` to reduce peak host memory. Read and decode
-times can overlap the preceding VAE and DiT work. Average
-the last partial group over its actual size. Each epoch takes
-`ceil((N_short_train + long_repeats * N_long_train) / accumulation)` updates.
-Five epochs require an explicit extension. The default evaluates four times
-per epoch and records best and last. Optional early stopping monitors
-`loss` with patience counted in validation events.
+Each GPU processes one BF16 joint example at a time. AdamW uses weight
+decay 0.01, norm clipping 1.0 and four accumulated examples per GPU.
+Caption dropout is 0.1. One CPU worker can prepare the next draw within
+an update. Set `cpu_prefetch: false` to reduce peak host memory.
 
-Keep each `best` or `last` adapter with its matching `.pt` to resume. The state
-contains AdamW, the constant scheduler, no BF16 scaler, step, zero-based
-epoch, next sample, RNG state, validation history and configuration/index
-fingerprints. `split.json` lists subset, ID, group and split. Resume and
-validation compare project-relative filenames, sizes and modification times.
-During an active run the loader also checks ctime and inode before reading
-each quartet. An exclusive advisory lock protects the output directory.
-`train.jsonl` contains draw details, timings
-and peak allocated GPU memory at the configured logging interval. Inference
-and Stage 2 only need the adapter.
+For W processes launched by torchrun, each update partitions up to 4W
+consecutive examples from a shared epoch permutation. Sum gradients across
+ranks before clipping and average over the actual global count, including
+the last partial group. Each epoch has ceil((N_short + 3 N_long)/(4W))
+updates. The LR decays linearly from 1e-4 to 1e-5 over five such epochs.
+A shorter `--epochs` caps execution at that epoch while keeping the same LR
+horizon, so it can be extended to five with the same world size.
+
+Every 5,000 global training examples, the first completed update crossing
+the threshold writes `sample_NNNNNNNNN.safetensors` and a matching `.pt`.
+The name records the actual count. `last` follows every periodic and
+epoch-end save. `best` follows the lowest validation FM loss. Rank zero
+evaluates and saves once at each epoch end. Validation contributes zero
+training examples and zero updates. Use `--save-every-samples` to specify
+the interval in samples. Stage 2 also counts samples. Only the baseline uses `--save-every`.
+
+Resume in place from `last.safetensors`. To branch from another saved
+adapter, choose an empty `--output-dir` under `outputs/`. Keep its matching
+`.pt` for AdamW, linear scheduler, step, completed sample count, zero-based
+epoch and cursor, per-rank RNG, validation history and data/configuration
+fingerprints. The paired files share a run ID. Old training states use a
+different policy and cannot resume this run. Inference and Stage 2 only
+need the adapter.
+
+`split.json` stores subset, ID, source group and split. Resume and validation
+compare project-relative filenames, sizes and modification times. Each
+read also checks the in-session ctime and inode. An advisory lock protects
+the output directory. `train.jsonl` records applied and next LR, draw
+details, timing and peak allocated memory at the logging interval.
 
 ```bash
 python train.py --stage stage1 --validate --resume outputs/stage1/best.safetensors
@@ -270,12 +294,16 @@ subset, with zero selecting all. New Stage 1 adapters carry validation keys,
 file signatures and a draw-policy digest. Verification rejects changed files
 or settings. An explicit smaller evaluation can select a subset of the saved
 keys. Check that `validation_signature` matches before comparing results.
-Older adapters with no validation metadata report `checkpoint_bound=false`. Each fixed draw uses all three modes with
-shared epsilon, no caption dropout and isolated RNG. The primary score is
-the configured mode-weighted mean over held-out originals. Long also has
-a paired Short-range control with the same mask, caption, sigmas and noise.
-Grouped means count individual forward cases, including controls. The
-`population` rows separate the control from the primary draws.
+Older adapters without validation metadata report `checkpoint_bound=false`.
+
+Each held-out video uses a fixed grid, mask, Gaussian noise and base sigma
+draw. Score Mixed and Pure insertion once each, with caption dropout off
+and isolated RNG. The primary score averages 0.8 × Mixed + 0.2 × Pure
+over originals. Subset, source, stride and mask summaries use this same
+weighting. Mode means use one loss per original. Sigma bins use one
+generated-region velocity MSE per Active from both forwards, with a
+separate bin for exactly 1. The default evaluation has no rollout.
+
 `--diagnose` blocks peer self-attention in every layer while preserving
 positions and timesteps. Positive `error_reduction` means the joint velocity
 is closer to GT. Prediction change alone cannot establish improvement.
@@ -285,14 +313,12 @@ without CFG, memory, hierarchical insertion or pixel decoding.
 
 ### Stage 2
 
-See the [Stage 2 guide](stage2.md) for the schedule, pilot settings, verified
-entry points and checkpoint contract. Both stages use the same quartet index,
-source split, crop encoder and generated-region flow objective. Stage 2 also
-samples an inference step, packs the observed neighbours of each Active and
-learns a shared bias for each generated query and permitted source group.
-Measurement supervises a predictor using the local flow gradient. Revision
-uses its predictions to change the actual joint attention. Each draw runs one
-mode and backpropagates through a single model call.
+The [Stage 2 guide](stage2.md) describes the sampler, objective and checkpoint
+contract. Both stages share the quartet index, original-video split, crop
+encoder and generated-region flow objective. Stage 2 alternates old and new
+positions within each 16-Active window. On Long clips, each generated query
+uses the predicted source biases during the same forward pass that supplies
+its local gradient supervision. Short clips use the memory-free FM path.
 
 `training.stage2.long_clip.prepare_pair` and `sample_stage2` remain available
 for legacy prefix callers. The training runner uses `epoch_plans`, `read_draw`

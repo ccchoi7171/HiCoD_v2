@@ -12,12 +12,9 @@ from peft import LoraConfig, get_peft_model
 from hicod.denoising import training_pair
 from hicod.dit import predict_joint
 from hicod.memory import ObservationMemoryBank, build_observation_memory
-from hicod.utility import install_utilities
+from hicod.utility import install_utilities, validate_utility
 from models import ltx
 from training.objective import joint_loss
-from training.stage2.active import Example
-from training.stage2.diagnostics import _agreement, contrast
-from training.stage2.sampling import plan_case
 
 
 def _tiny_backbone(blocks=1) -> LTXModel:
@@ -57,7 +54,6 @@ def _model(*, seed: int = 6, beta: float = 1.0, dropout: float = 0.0, blocks: in
             "blocks": list(range(blocks)),
             "grouping": "split",
             "width": 16,
-            "measurement_probability": 0.5,
             "loss_weight": 1.0,
             "beta": beta,
             "target_scale": 1.0,
@@ -97,21 +93,26 @@ def _parameters(utilities):
     return tuple(parameter for parameter in utilities.parameters() if parameter.requires_grad)
 
 
-def _mse(prediction, target, valid):
-    return ((prediction - target).square() * valid).sum() / valid.sum()
-
-
-def _sign_score(prediction, target, valid):
-    keep = valid & target.ne(0)
-    return (prediction[keep].sign() == target[keep].sign()).float().mean()
-
-
-def _ranking_score(prediction, target, valid):
-    prediction, target = prediction[valid], target[valid]
-    i, j = torch.triu_indices(target.numel(), target.numel(), offset=1)
-    truth, estimate = target[i] - target[j], prediction[i] - prediction[j]
-    keep = truth.ne(0)
-    return torch.where(estimate[keep].eq(0), 0.5, (estimate[keep].sign() == truth[keep].sign()).float()).mean()
+def test_v3_config_rejects_alternating_mode_and_v2_remains_loadable() -> None:
+    cfg = {
+        "enabled": True,
+        "blocks": [0],
+        "grouping": "split",
+        "width": 16,
+        "loss_weight": 1.0,
+        "beta": 1.0,
+        "target_scale": 1.0,
+        "query_chunk": 128,
+    }
+    validate_utility(cfg)
+    legacy = {**cfg, "measurement_probability": 0.5}
+    try:
+        validate_utility(legacy)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("v3 accepted the removed alternating-mode probability")
+    validate_utility(legacy, legacy=True)
 
 
 def test_zero_initialization_beta_zero_and_d0_match_native_without_mutation() -> None:
@@ -124,7 +125,7 @@ def test_zero_initialization_beta_zero_and_d0_match_native_without_mutation() ->
     window, _, context, _ = fixture
     tokens, text = window.tokens.clone(), context.clone()
     start = torch.get_rng_state()
-    revised, aux = _predict(model, fixture, utility_mode="revision", return_aux=True)
+    revised, aux = _predict(model, fixture, utility_mode="joint", return_aux=True)
     end = torch.get_rng_state()
     torch.set_rng_state(start)
     native = _predict(model, fixture, disable_utility=True)
@@ -174,6 +175,10 @@ def test_predictor_uses_permitted_memory_but_not_forbidden_memory() -> None:
     _, permitted = _predict(model, changed(1), utility_mode="revision", return_aux=True)
     _, forbidden = _predict(model, changed(3), utility_mode="revision", return_aux=True)
     first = slice(0, 30)
+    assert set(baseline.layout.kinds) == {"observed", "generated", "memory"}
+    for kind in ("observed", "generated", "memory"):
+        columns = torch.tensor([value == kind for value in baseline.layout.kinds])
+        assert baseline.valid[..., columns].any(), kind
     valid = baseline.valid[:, :, first]
     assert torch.equal(baseline.valid, permitted.valid) and torch.equal(baseline.valid, forbidden.valid)
     assert not torch.equal(baseline.u[baseline.valid], no_summary.u[baseline.valid])
@@ -181,7 +186,7 @@ def test_predictor_uses_permitted_memory_but_not_forbidden_memory() -> None:
     assert torch.equal(baseline.u[:, :, first][valid], forbidden.u[:, :, first][valid])
 
 
-def test_checkpointing_preserves_revision_output_loss_and_utility_gradient() -> None:
+def test_checkpointing_preserves_joint_output_loss_and_utility_gradient() -> None:
     model, utilities = _model()
     fixture = _fixture(model)
     with torch.no_grad():
@@ -193,8 +198,8 @@ def test_checkpointing_preserves_revision_output_loss_and_utility_gradient() -> 
         model.load_state_dict(state)
         model.transformer.get_base_model().set_gradient_checkpointing(enabled)
         model.zero_grad(set_to_none=True)
-        velocity, _ = _predict(model, fixture, utility_mode="revision", return_aux=True)
-        loss = joint_loss(fixture[0], velocity, fixture[1])
+        velocity, aux = _predict(model, fixture, utility_mode="joint", return_aux=True)
+        loss = joint_loss(fixture[0], velocity, fixture[1]) + aux.weighted_u2
         loss.backward()
         results.append(
             (velocity.detach(), loss.detach(), tuple(p.grad.detach().clone() for p in _parameters(utilities)))
@@ -214,67 +219,42 @@ def test_checkpointing_preserves_revision_output_loss_and_utility_gradient() -> 
     )
 
 
-def test_measurement_learns_leaf_bias_target_then_revision_updates_from_fm_only() -> None:
+def test_joint_single_backward_matches_explicit_target_and_isolates_lora() -> None:
     model, utilities = _model()
     fixture = _fixture(model)
     window, target, _, _ = fixture
-    _, initial = _predict(model, fixture, utility_mode="measurement", return_aux=True)
-    leaf = torch.zeros_like(initial.u, requires_grad=True)
-    measured = _predict(model, fixture, utility_override=leaf)
-    actual_target = -torch.autograd.grad(joint_loss(window, measured, target), leaf)[0].detach()
-    valid = initial.valid
-    initial_mse = _mse(initial.u.detach(), actual_target, valid)
-    initial_sign = _sign_score(initial.u.detach(), actual_target, valid)
-    initial_rank = _ranking_score(initial.u.detach(), actual_target, valid)
-    frozen = {name: p.detach().clone() for name, p in model.named_parameters() if "hicod_utilities" not in name}
-    optimizer = torch.optim.Adam(_parameters(utilities), lr=1e-4)
-    output_gradient = hidden_gradient = None
-    for step in range(100):
-        optimizer.zero_grad(set_to_none=True)
-        velocity, aux = _predict(model, fixture, utility_mode="measurement", return_aux=True)
-        (joint_loss(window, velocity, target) + aux.weighted_u2).backward()
-        if step == 0:
-            output_gradient = sum(m.output.weight.grad.detach().square().sum() for m in utilities.values()).sqrt()
-        if step == 1:
-            hidden_gradient = sum(
-                p.grad.detach().square().sum()
-                for module in utilities.values()
-                for name, p in module.named_parameters()
-                if not name.startswith("output.") and p.grad is not None
-            ).sqrt()
-        optimizer.step()
-
-    _, learned = _predict(model, fixture, utility_mode="measurement", return_aux=True)
-    final_mse = _mse(learned.u.detach(), actual_target, valid)
-    final_sign = _sign_score(learned.u.detach(), actual_target, valid)
-    final_rank = _ranking_score(learned.u.detach(), actual_target, valid)
-    assert output_gradient is not None and output_gradient.item() > 0
-    assert hidden_gradient is not None and hidden_gradient.item() > 0
-    assert final_mse < initial_mse and final_sign > initial_sign and final_rank > initial_rank
+    with torch.no_grad():
+        for module in utilities.values():
+            module.output.weight.normal_(std=0.02)
     for name, parameter in model.named_parameters():
-        if name in frozen:
-            assert torch.equal(parameter, frozen[name]), name
-            assert parameter.grad is None
+        if ".lora_" in name:
+            parameter.requires_grad_(True)
+    utility_params = _parameters(utilities)
+    lora_params = tuple(p for name, p in model.named_parameters() if ".lora_" in name and p.requires_grad)
 
-    optimizer.zero_grad(set_to_none=True)
-    revision, _ = _predict(model, fixture, utility_mode="revision", return_aux=True)
-    joint_loss(window, revision, target).backward()
-    revision_gradient = sum(p.grad.detach().square().sum() for p in _parameters(utilities)).sqrt()
-    before = tuple(p.detach().clone() for p in _parameters(utilities))
-    optimizer.step()
-    assert revision_gradient.item() > 0
-    assert any(not torch.equal(old, new) for old, new in zip(before, _parameters(utilities), strict=True))
-    print(
-        {
-            "leaf_target_abs_mean": actual_target[valid].abs().mean().item(),
-            "utility_mse": [initial_mse.item(), final_mse.item()],
-            "sign_score": [initial_sign.item(), final_sign.item()],
-            "ranking_score": [initial_rank.item(), final_rank.item()],
-            "first_output_grad": output_gradient.item(),
-            "hidden_grad_after_one_update": hidden_gradient.item(),
-            "revision_fm_grad": revision_gradient.item(),
-        }
+    _, initial = _predict(model, fixture, utility_mode="revision", return_aux=True)
+    leaf = initial.bias.detach().clone().requires_grad_()
+    velocity = _predict(model, fixture, utility_override=leaf)
+    fm = joint_loss(window, velocity, target)
+    (g,) = torch.autograd.grad(fm, leaf, retain_graph=True)
+    expected_utility = torch.autograd.grad(
+        ((initial.u + g.detach())[initial.valid].square().mean()), utility_params, allow_unused=True
     )
+    expected_lora = torch.autograd.grad(fm, lora_params)
+
+    model.zero_grad(set_to_none=True)
+    joint, aux = _predict(model, fixture, utility_mode="joint", return_aux=True)
+    actual_loss = joint_loss(window, joint, target) + aux.weighted_u2
+    actual_loss.backward()
+    torch.testing.assert_close(joint, velocity, rtol=0, atol=0)
+    for parameter, expected in zip(utility_params, expected_utility, strict=True):
+        actual = torch.zeros_like(parameter) if parameter.grad is None else parameter.grad
+        want = torch.zeros_like(parameter) if expected is None else expected
+        torch.testing.assert_close(actual, want, rtol=2e-5, atol=2e-7)
+    for parameter, expected in zip(lora_params, expected_lora, strict=True):
+        torch.testing.assert_close(parameter.grad, expected, rtol=2e-5, atol=2e-7)
+    assert sum(p.grad.square().sum() for p in utility_params if p.grad is not None).sqrt() > 0
+    print({"joint_fm": fm.item(), "valid_groups": int(aux.valid.sum()), "single_backward": True})
 
 
 def test_multiblock_checkpoint_surrogate_matches_leaf_loss_for_shared_lora():
@@ -291,79 +271,23 @@ def test_multiblock_checkpoint_surrogate_matches_leaf_loss_for_shared_lora():
     with torch.no_grad():
         _, init = _predict(model, fixture, return_aux=True)
     params = tuple(p for p in model.parameters() if p.requires_grad)
-    leaf = torch.zeros_like(init.bias, requires_grad=True)
+    leaf = init.bias.detach().clone().requires_grad_()
     velocity, reference = _predict(model, fixture, return_aux=True, utility_override=leaf)
     fm = joint_loss(window, velocity, target)
     (g,) = torch.autograd.grad(fm, leaf, retain_graph=True)
     assert all(x.abs().sum() > 0 for x in g)
     explicit = fm + (reference.u + g.detach())[reference.valid].square().mean()
     expected = torch.autograd.grad(explicit, params)
-    measured, aux = _predict(model, fixture, return_aux=True, utility_mode="measurement")
-    actual = torch.autograd.grad(joint_loss(window, measured, target) + aux.weighted_u2, params)
-    torch.testing.assert_close(measured, velocity, atol=0, rtol=0)
-    assert len(aux.blocks) == 2 and aux.bias.eq(0).all()
+    joint, aux = _predict(model, fixture, return_aux=True, utility_mode="joint")
+    actual = torch.autograd.grad(joint_loss(window, joint, target) + aux.weighted_u2, params)
+    # The leaf intervention selects the diagnostic checkpoint path. CPU SDPA can
+    # differ by one FP32 ULP while using the identical group bias.
+    torch.testing.assert_close(joint, velocity, atol=2.5e-7, rtol=0)
+    assert len(aux.blocks) == 2
+    torch.testing.assert_close(aux.bias, init.bias, atol=2e-8, rtol=0)
     for left, right in zip(expected, actual, strict=True):
         torch.testing.assert_close(left, right, atol=1e-7, rtol=1e-5)
     print({"multiblock_shared_max": max(float((a - b).abs().max()) for a, b in zip(expected, actual, strict=True))})
-
-
-def test_one_factor_diagnostics_with_nonzero_predictor():
-    model, utilities = _model()
-    model.requires_grad_(False).eval()
-    utilities["0"].output.weight.normal_(std=0.1)
-    cfg: dict = {
-        "hierarchical": {"prompt_sigma": 0.5},
-        "utility": {"target_scale": 1.0},
-        "validation": {"delta": 0.05, "probes": 4},
-    }
-    for step in (8, 9):
-        plan = plan_case(5, step, max_active=2, window_size=2, window_overlap=0, k=2)
-        assert plan.depth == 1 and plan.ids == (0, 2)
-        torch.manual_seed(123)
-        bank = ObservationMemoryBank(torch.randn(8, 5, 4, 4), 33, 24, (5, 6), (1, 1, 5, 5))
-        memory = build_observation_memory(bank, plan.depth, plan.global_ids, plan.ids, "cpu")
-        window, target = training_pair(
-            model,
-            bank,
-            torch.randn(8, 5, 5, 6),
-            plan.ids,
-            torch.tensor(plan.sigmas),
-            torch.randn(1, 8, 2, 5, 6),
-            memory=memory,
-        )
-        context, mask = torch.randn(1, 4, 64), torch.ones(1, 4, dtype=torch.long)
-        ex = Example(window, target, context, mask, plan, {})
-        frozen = window.tokens.clone()
-        rng = torch.get_rng_state()
-        velocity, aux = _predict(model, (window, target, context, mask), return_aux=True, profile=True)
-        results = {}
-        for mode in ("zero", "shuffle", "summary", "gradient", "perturb", "new_observed", "new_generated"):
-            cfg["validation"]["contrast"] = mode
-            result = contrast(model, ex, velocity, aux, None, cfg)
-            assert "skipped" not in result
-            results[mode] = result
-        assert results["shuffle"]["velocity_delta_mse"] > 0
-        assert results["summary"]["summary_u_delta"]["abs_quantiles"][-1] > 0
-        print({"zero_grad_kernel_diff": results["zero"]["control_fm"] - results["gradient"]["control_fm"]})
-        assert abs(results["zero"]["control_fm"] - results["gradient"]["control_fm"]) < 1e-6
-        assert results["perturb"]["zero_forward_fm"] == results["zero"]["control_fm"]
-        assert results["gradient"]["zero_mse"] > 0
-        assert results["perturb"]["directional"]["count"] == 8
-        for mode in ("new_observed", "new_generated"):
-            assert results[mode]["existing_control_fm"] != results[mode]["existing_fm"]
-        assert torch.equal(window.tokens, frozen) and torch.equal(rng, torch.get_rng_state())
-        assert all(p.grad is None for p in model.parameters())
-        print({"diagnostic_step": step, "normal_fm": joint_loss(window, velocity, target).item(), "results": results})
-
-
-def test_tied_rank_and_zero_controls():
-    x = torch.tensor([1.0, 1.0, 3.0, 4.0, 0.0])
-    y = torch.tensor([1.0, 2.0, 3.0, 3.0, 5.0])
-    result = _agreement(x, y)
-    # Average ranks [1.5,1.5,3,4] and [1,2,3.5,3.5].
-    assert result["usable"] == 4 and result["near_zero"] == 1
-    assert abs(result["spearman"] - 8 / 9) < 1e-12
-    assert _agreement(x, torch.zeros_like(x))["sign_match"] is None
 
 
 if __name__ == "__main__":

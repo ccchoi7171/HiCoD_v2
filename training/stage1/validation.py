@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import random
 from collections import defaultdict
 from itertools import pairwise
 from statistics import fmean
@@ -27,6 +28,7 @@ def validation_spec(cfg: dict, samples: list[Sample]) -> dict:
     keys = (
         "seed",
         "precision",
+        "lora",
         "active_count",
         "long_min_stride",
         "noise_probabilities",
@@ -35,7 +37,7 @@ def validation_spec(cfg: dict, samples: list[Sample]) -> dict:
     )
     policy = {key: cfg[key] for key in keys}
     policy["device"] = torch.device(cfg["device"]).type
-    policy["version"] = 1
+    policy["version"] = 2
     digest = hashlib.sha256(json.dumps(policy, sort_keys=True).encode())
     digest.update(project_path(cfg["base_config"]).read_bytes())
     members = {}
@@ -52,7 +54,10 @@ def check_validation(cfg: dict, samples: list[Sample], *, selected: bool) -> dic
     saved = None
     if cfg["resume"]:
         with safe_open(project_path(cfg["resume"]), framework="pt") as f:
-            saved = (f.metadata() or {}).get("hicod_validation")
+            metadata = f.metadata() or {}
+            if "hicod_stage2" in metadata:
+                raise ValueError("Stage 1 validation requires a Stage 1 adapter")
+            saved = metadata.get("hicod_validation")
     if saved:
         original = json.loads(saved)
         subset = selected or cfg["validation_limit"] > 0
@@ -86,86 +91,75 @@ def _rollout(model: LTXVideo, example: Example, prompt: float, steps: int) -> di
     }
 
 
-def _groups(info: dict) -> dict:
-    stride, gap = info["stride"], info["sigma_gap"]
-    width = "1-15" if stride < 16 else "16-63" if stride < 64 else "64-127" if stride < 128 else "128+"
-    gap_bin = (
-        "0"
-        if gap == 0
-        else "(0,.25]"
-        if gap <= 0.25
-        else "(.25,.5]"
-        if gap <= 0.5
-        else "(.5,.75]"
-        if gap <= 0.75
-        else "(.75,1)"
-    )
-    return {
-        "subset": info["subset"],
-        "source": info["source"],
-        "stride": width,
-        "subset_stride": f"{info['subset']}/{width}",
-        "mode": info["mode"],
-        "sigma_gap": gap_bin,
-        "mask": info["mask_type"],
-        "population": "long_short_control" if info["short_control"] else info["subset"],
-    }
+def _frame_losses(window, prediction, target) -> list[float]:
+    """Mean velocity error per Active over its own generated tokens and all channels."""
+    k = len(window.active_ranges)
+    generated = window.generation_mask[:, : window.active_count].reshape(k, -1)
+    mse = (prediction.float() - target.float()).square().mean(-1).reshape(k, -1)
+    return ((mse * generated).sum(1) / generated.sum(1)).tolist()
+
+
+def _sigma_bin(sigma: float) -> str:
+    if sigma == 1.0:
+        return "1"
+    return ("[0,.2)", "[.2,.4)", "[.4,.6)", "[.6,.8)", "[.8,1)")[int(5 * sigma)]
 
 
 @torch.no_grad()
 def evaluate(
     model: LTXVideo, samples: list[Sample], cfg: dict, *, diagnose: bool = False, inference_steps: int = 0
 ) -> dict:
-    """Compare all three modes using the same mask, selected frames, caption and epsilon."""
+    """Score both modes on every held-out original with one fixed mask, grid and epsilon."""
     if not samples or any(s.split != "validation" for s in samples):
         raise ValueError("Validation requires a nonempty held-out split")
-    was_training = model.training
+    was_training, python_rng = model.training, random.getstate()
     model.eval()
     primary: list[float] = []
     bins: dict[str, dict[str, list[dict]]] = defaultdict(lambda: defaultdict(list))
     probes = []
     devices = [model.device] if model.device.type == "cuda" else []
+    prompt = cfg["prompt_sigma"]
     try:
         with torch.random.fork_rng(devices=devices):
+            random.seed(cfg["seed"])
             torch.random.default_generator.manual_seed(cfg["seed"])
             if devices:
                 torch.cuda.manual_seed(cfg["seed"])
             for sample in samples:
-                for control in [False, True] if sample.subset == "longvideos" else [False]:
-                    example = prepare(
-                        model, read_draw(sample, cfg, epoch=-1, repeat=0, short_stride=control), empty_prompt=None
-                    )
-                    weighted = 0.0
-                    prompt = cfg["prompt_sigma"]
-                    for mode in MODES:
-                        window, target = example.pair(model, cfg, mode)
-                        args = (model, window, *example.text)
-                        pred = predict_joint(*args, prompt_sigma=prompt)
-                        loss = joint_loss(window, pred, target).item()
-                        values = {"loss": loss}
-                        weighted += loss * cfg["noise_probabilities"][mode]
-                        if diagnose:
-                            isolated = predict_joint(*args, prompt_sigma=prompt, isolate_actives=True)
-                            blocked = joint_loss(window, isolated, target).item()
-                            change = joint_loss(window, isolated, pred).item()
-                            values.update(
-                                isolated_loss=blocked, prediction_change_mse=change, error_reduction=blocked - loss
-                            )
-                        if not all(map(math.isfinite, values.values())):
-                            raise FloatingPointError(f"Non-finite validation metrics for {sample.id}/{mode}")
-                        for axis, group in _groups(example.info).items():
-                            bins[axis][group].append(values)
-                    if not control:
-                        primary.append(weighted)
-                    if inference_steps:
-                        metrics = _rollout(model, example, prompt, inference_steps)
-                        if not all(map(math.isfinite, metrics.values())):
-                            raise FloatingPointError(f"Non-finite inference metrics for {sample.id}")
-                        probes.append(
-                            dict(subset=sample.subset, id=sample.id, ids=example.ids, control=control, **metrics)
+                draw = read_draw(sample, cfg, epoch=-1, repeat=0)
+                example = prepare(model, draw, empty_prompt=None)
+                del draw
+                weighted = 0.0
+                for mode in MODES:
+                    window, target = example.pair(model, cfg, mode)
+                    args = (model, window, *example.text)
+                    pred = predict_joint(*args, prompt_sigma=prompt)
+                    loss = joint_loss(window, pred, target).item()
+                    values = {"loss": loss}
+                    weighted += loss * cfg["noise_probabilities"][mode]
+                    if diagnose:
+                        isolated = predict_joint(*args, prompt_sigma=prompt, isolate_actives=True)
+                        blocked = joint_loss(window, isolated, target).item()
+                        change = joint_loss(window, isolated, pred).item()
+                        values.update(
+                            isolated_loss=blocked, prediction_change_mse=change, error_reduction=blocked - loss
                         )
+                    if not all(map(math.isfinite, values.values())):
+                        raise FloatingPointError(f"Non-finite validation metrics for {sample.id}/{mode}")
+                    bins["mode"][mode].append(values)
+                    frames = _frame_losses(window, pred, target)
+                    for sigma, fm in zip(example.info["sigmas"], frames, strict=True):
+                        bins["sigma"][_sigma_bin(sigma)].append({"loss": fm})
+                # Keep the same 80/20 policy for the checkpoint metric and its per-subset summaries.
+                primary.append(weighted)
+                for key in ("subset", "source", "stride", "mask_type"):
+                    bins[key][str(example.info[key])].append({"loss": weighted})
+                if inference_steps:
+                    metrics = _rollout(model, example, prompt, inference_steps)
+                    probes.append(dict(subset=sample.subset, id=sample.id, ids=example.ids, **metrics))
     finally:
         model.train(was_training)
+        random.setstate(python_rng)
 
     def summarize(rows: list[dict]) -> dict:
         return {"count": len(rows), **{key: fmean(row[key] for row in rows) for key in rows[0]}}

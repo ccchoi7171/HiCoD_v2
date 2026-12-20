@@ -1,4 +1,4 @@
-"""Single-device LoRA updates and checkpoints shared with the baseline training loop."""
+"""LoRA updates and checkpoints shared with the baseline training loop."""
 
 from __future__ import annotations
 
@@ -199,16 +199,30 @@ def accumulated_step(
     max_norm: float,
     *,
     probe: torch.Tensor | None = None,
+    global_count: int | None = None,
 ) -> tuple[float, float, float]:
-    """Average over the actual group size. An absent optimizer means backward only."""
+    """Average over actual examples, including uneven shards of the last Stage 1 group."""
     if optimizer is not None:
         optimizer.zero_grad(set_to_none=True)
+    divisor = count if global_count is None else global_count
     total = 0.0
     for _, loss in zip(range(count), losses, strict=True):
         if not torch.isfinite(loss):
             raise FloatingPointError("Non-finite training loss")
-        (loss / count).backward()
-        total += loss.item() / count
+        (loss / divisor).backward()
+        total += loss.item() / divisor
+    if global_count is not None:
+        # Only the LoRA tensors are trainable. Synchronize once per group before
+        # clipping, including ranks with no examples in a partial final update.
+        for param in params:
+            if param.grad is None:
+                if count:
+                    raise RuntimeError("Missing Stage 1 LoRA gradient")
+                param.grad = torch.zeros_like(param)
+            torch.distributed.all_reduce(param.grad)
+        reduced = torch.tensor(total, device=params[0].device, dtype=torch.float64)
+        torch.distributed.all_reduce(reduced)
+        total = reduced.item()
     norm = torch.nn.utils.clip_grad_norm_(params, max_norm, error_if_nonfinite=True)
     delta = 0.0
     if optimizer is not None:

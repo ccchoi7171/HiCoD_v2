@@ -1,11 +1,13 @@
-# Stage 2 pilot values for verification. Review sampling, losses and budget before training.
+# One 16-Active example per forward. Initialize from the Stage 1 best adapter.
 stage: stage2
 base_config: configs/base.yaml
-inference_config: configs/inference.yaml  # Single source for the global schedule, windows and prompt sigma
+inference_config: configs/inference.yaml  # Prompt sigma and inference metadata only
 device: cuda
 precision: bf16
 seed: 1729
-stage1_adapter: null
+stage1_adapter: null  # Defaults to outputs/stage1/best.safetensors for fresh runs
+# Must match Stage 1, including both FFN projections.
+lora: {rank: 128, alpha: 128, dropout: 0.0, ffn_rank: 64, ffn_alpha: 64}
 resume: null
 output_dir: outputs/stage2
 
@@ -24,7 +26,7 @@ data:
   test_ids: null
 
 caption_dropout: 0.10
-memory: sparse  # sparse | full. Hierarchical inference always uses full memory.
+memory: sparse  # Hierarchical inference uses full memory.
 spatial_mask:
   canvas_size: 768
   probabilities:
@@ -46,29 +48,16 @@ spatial_mask:
   symmetry_probability: {opposite: 0.50, all: 0.75}
   asymmetric_split: [0.30, 0.70]
 
-# Provisional Stage 2 sampler settings. Review before full training.
 sampling:
-  late_steps: 8
-  draws_per_epoch: 23000
-  source_weights: {short: 0.20, long: 0.80}
-  state_weights:
-    depth_5: 0.10
-    depth_4: 0.10
-    depth_3: 0.10
-    depth_2: 0.10
-    depth_1: 0.10
-    depth_0_entry: 0.10
-    depth_0_progress: 0.20
-    depth_0_late: 0.20
-  k_weights: {'8': 0.70, '16': 0.20, full: 0.10}
-  entry_probability: 0.25
+  active_count: 16
+  short_per_long: 0.25
+  insertion_probability: 0.20  # Probability of q = 1, independent of the inference schedule
 
 utility:
   enabled: true
   blocks: [23]  # zero-based video self-attention indices
-  grouping: split  # split | frame
+  grouping: split
   width: 32
-  measurement_probability: 0.5
   loss_weight: 1.0
   beta: 1.0
   target_scale: 1.0
@@ -77,18 +66,14 @@ utility:
 cpu_prefetch: true
 gradient_checkpointing: true
 gradient_accumulation_steps: 4
-epochs: 1
-learning_rate: 0.0001
+epochs: 5
+learning_rate: 0.00001
 utility_learning_rate: 0.0001
 weight_decay: 0.01
 max_grad_norm: 1.0
-save_every: 500
+save_every_samples: 5000
 log_every: 10
-validations_per_epoch: 4
-validation_limit: 2  # Per subset. 0 uses every held-out original.
-validation:
-  k: 8  # Positive integer or full, independent of the training mixture
-  long_states: [entry, progress]  # Also supports first, zero_entry and late
+validation:  # Once per epoch on every held-out video. Controls only used with --diagnose.
   contrast: zero  # Selected only by explicit --validate --diagnose
   delta: 0.05
   probes: 8

@@ -152,8 +152,13 @@ def run(config: dict[str, Any], *, input_path: Path, checkpoint: Path | None, ou
     checkpoint_value = None if checkpoint is None else checkpoint.relative_to(root)
     model.load_transformer(adapter_path=checkpoint_value)
     spec = getattr(model, "stage2_spec", None)
-    if spec and (joint is None or spec["hierarchical"] != config["hierarchical"]):
-        raise ValueError("Use hierarchical inference with this Stage 2 checkpoint's training schedule")
+    if spec:
+        preset = dict(spec["hierarchical"])
+        if spec["version"] == 3 and joint is not None:
+            # The joint sampler has no fixed insertion step. Permit cadence ablations.
+            preset["insertion_interval"] = joint.insertion_interval
+        if joint is None or preset != config["hierarchical"]:
+            raise ValueError("Use hierarchical inference with the Stage 2 checkpoint's compatible preset")
     counts: dict[str, int] = {}
     if joint is None:
         steps = int(config["denoising_steps"])

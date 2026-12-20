@@ -27,7 +27,7 @@ def _distribution(x):
 
 @torch.no_grad()
 def describe(aux):
-    return {
+    result = {
         "blocks": aux.blocks,
         "ids": aux.layout.ids,
         "kinds": aux.layout.kinds,
@@ -35,6 +35,15 @@ def describe(aux):
         "bias": _distribution(aux.bias[aux.valid]),
         "mass": aux.mass,
     }
+    result["by_group"] = {}
+    for kind in ("observed", "generated", "memory"):
+        selected = torch.tensor([value == kind for value in aux.layout.kinds], device=aux.valid.device)
+        valid = aux.valid & selected
+        result["by_group"][kind] = {
+            "u": _distribution(aux.u[valid]) if valid.any() else {"count": 0},
+            "bias": _distribution(aux.bias[valid]) if valid.any() else {"count": 0},
+        }
+    return result
 
 
 def _agreement(estimate, truth, eps=1e-12):
@@ -79,7 +88,7 @@ def _shuffle(window):
 
 def _full(model, example, sample, cfg):
     full = dict(cfg, memory="full")
-    draw = read_draw(sample, full, example.plan, 0, validation=True)
+    draw = read_draw(sample, full, example.plan, example.plan.seed, validation=True)
     reference = prepare(model, draw, full, None, profile=True)
     window = reference.window
     # VAE chunk boundaries can round BF16 differently. Preserve all shared input tokens.
@@ -136,7 +145,7 @@ def contrast(model, example, velocity, aux, sample, cfg):
         alt, alternative = predict(utility_summary="earliest", return_aux=True)
         result["summary_u_delta"] = _distribution((alternative.u - aux.u)[aux.valid])
     elif mode in ("new_observed", "new_generated"):
-        new = {i for i, birth in zip(plan.ids, plan.birth, strict=True) if birth == plan.depth}
+        new = {i for i, is_new in zip(plan.ids, plan.new, strict=True) if is_new}
         existing = torch.zeros(window.active_count, dtype=torch.bool, device=model.device)
         for frame, (a, b) in window.active_ranges.items():
             if frame not in new:
@@ -164,22 +173,23 @@ def contrast(model, example, velocity, aux, sample, cfg):
         if any(p.requires_grad for p in model.parameters()):
             raise ValueError("Explicit g diagnostics require a frozen validation model")
         with torch.enable_grad():
-            leaf = torch.zeros_like(aux.bias, requires_grad=True)
+            # Measure g at the same Revision bias used by normal validation.
+            leaf = aux.bias.detach().clone().requires_grad_(True)
             prediction, measured = predict(utility_override=leaf, return_aux=True)
             (g,) = torch.autograd.grad(fm(prediction), leaf)
             alt = prediction.detach()
         # Later selected blocks see different inputs when earlier biases shift.
-        # Use u from the zero-bias pass for the Measurement objective.
+        # The explicit target is diagnostic-only and is measured at Revision bias.
         valid = measured.valid
-        u, truth = measured.u.detach()[valid], -cfg["utility"]["target_scale"] * g[valid]
+        u, truth = aux.u.detach()[valid], -cfg["utility"]["target_scale"] * g[valid]
         first = valid.nonzero()[0]
         block, _, query = first[:3].tolist()
         row = (block, 0, query)
         result.update(
             g=_distribution(g[valid]),
             row_sum_abs_max=g.sum(-1).abs().max().item(),
-            utility_mse=(u - truth).square().mean().item(),
-            zero_mse=truth.square().mean().item(),
+            utility_target_mse=(u - truth).square().mean().item(),
+            zero_target_mse=truth.square().mean().item(),
             agreement=_agreement(u, truth),
             trace={
                 "block": aux.blocks[block],
@@ -187,8 +197,7 @@ def contrast(model, example, velocity, aux, sample, cfg):
                 "owner": plan.ids[int(aux.layout.owner[query])],
                 "valid": valid[row].tolist(),
                 "g": g[row].tolist(),
-                "u": measured.u[row].detach().tolist(),
-                "revision_u": aux.u[row].tolist(),
+                "u": aux.u[row].tolist(),
                 "b": aux.bias[row].tolist(),
             },
         )
@@ -198,14 +207,14 @@ def contrast(model, example, velocity, aux, sample, cfg):
             indices = g.abs().masked_fill(~valid, -1).flatten().topk(n).indices
             probes = []
             # SDPA can choose a different kernel for a differentiable mask.
-            # Compare finite changes against a zero on the same no-grad backend.
-            baseline = fm(predict(utility_override=torch.zeros_like(g))).item()
-            result["zero_forward_fm"] = baseline
-            result["zero_kernel_delta"] = baseline - fm(alt).item()
+            # Probe around the actual Revision bias on the same no-grad backend.
+            baseline = fm(predict(utility_override=aux.bias)).item()
+            result["revision_forward_fm"] = baseline
+            result["revision_kernel_delta"] = baseline - fm(alt).item()
             for idx in indices.tolist():
                 for delta in (settings["delta"], -settings["delta"]):
-                    bias = torch.zeros_like(g)
-                    bias.view(-1)[idx] = delta
+                    bias = aux.bias.clone()
+                    bias.view(-1)[idx] += delta
                     actual = fm(predict(utility_override=bias)).item()
                     probes.append(
                         {

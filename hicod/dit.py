@@ -27,8 +27,9 @@ if TYPE_CHECKING:
 class JointInput:
     """Active frames in caller order followed by unique chronological memory tokens.
 
-    Relative bounds cover actives only. Actual bounds and keyframe flags cover
-    the full sequence. Frame ranges map original IDs to half-open output spans.
+    Relative bounds cover actives only. The full sequence in actual_positions
+    shares the local clock in v3. Legacy adapters use the original video clock
+    for Memory edges. Ranges always map original IDs to half-open output spans.
     """
 
     tokens: Tensor
@@ -40,6 +41,7 @@ class JointInput:
     generation_mask: Tensor  # [1,N] False for observations and memory
     canvas_shape: torch.Size  # [1,C,K,H,W]
     memory: MemoryInput | None
+    local_time: bool = False
 
     @property
     def active_count(self) -> int:
@@ -48,6 +50,32 @@ class JointInput:
     @property
     def sigmas(self) -> Tensor:
         return self.timesteps.values[0, 1:]
+
+
+def _local_memory(
+    memory: MemoryInput,
+    ids: tuple[int, ...],
+    stride: int,
+    active_bounds: Tensor,
+    seconds_per_latent: float,
+) -> MemoryInput:
+    """Interpolate LTX's causal time bounds at fractional Active ranks.
+
+    Inference can include the preceding/following half interval at window
+    boundaries. Translate the endpoint there to preserve its positive width.
+    Spatial extents, original IDs, ownership and physical kernels stay intact.
+    """
+    if stride < 1 or any(frame != ids[0] + i * stride for i, frame in enumerate(ids)):
+        raise ValueError("Local Memory time requires a regular increasing Active grid")
+    ranks = active_bounds.new_tensor([(j - ids[0]) / stride for j in memory.frame_indices])
+    interior = ranks.clamp(0, len(ids) - 1)
+    lo, hi = interior.floor().long(), interior.ceil().long()
+    bounds = torch.lerp(active_bounds[lo], active_bounds[hi], (interior - lo)[:, None])
+    bounds += (ranks - interior)[:, None] * seconds_per_latent
+    counts = [end - start for start, end in memory.frame_token_ranges.values()]
+    positions = memory.positions.clone()
+    positions[0, 0] = bounds.repeat_interleave(lo.new_tensor(counts), dim=0, output_size=memory.token_count)
+    return replace(memory, positions=positions)
 
 
 def prepare_joint_input(
@@ -59,11 +87,13 @@ def prepare_joint_input(
     memory: MemoryInput | None = None,
     *,
     active_only: bool = False,
+    local_time: bool = False,
+    time_stride: int | None = None,
 ) -> JointInput:
     """Restore observations over current [1,C,K,H,W] samples. Sigmas follow caller order.
 
-    Packed banks retain original IDs. ``active_only`` describes the GT tensor
-    accepted by ``training_pair`` and does not change observation lookup.
+    Stage 1 and joint Utility windows start at local time zero even when the
+    first source ID is nonzero. Index the observation bank with original IDs.
     """
     ids = tuple(frame_ids)
     if not ids or len(set(ids)) != len(ids) or any(type(i) is not int or i < 0 for i in ids):
@@ -84,27 +114,33 @@ def prepare_joint_input(
     sigmas = sigmas.to(device=active.device, dtype=torch.float32)
     if sigmas.shape != (len(ids),) or not ((sigmas >= 0) & (sigmas <= 1)).all():
         raise ValueError("Expected one finite flow sigma in [0,1] per active latent")
-    order = torch.tensor(ids, device="cpu")
     if packed_stage1:
-        # Stage 1 packs selected observations in caller order while preserving
-        # original IDs only for positional encoding.
+        # Source IDs identify the selected crops, never Stage 1 RoPE or keyframes.
+        order = torch.arange(len(ids), device="cpu")
         crop = bank.latent
     else:
+        order = torch.tensor(ids, device="cpu")
         try:
             offsets = [bank.id_to_offset[i] for i in ids]
             crop = bank.latent.index_select(1, torch.tensor(offsets, device=bank.latent.device))
         except KeyError as error:
             raise ValueError("Packed observation bank is missing an active frame") from error
+    if local_time:
+        if ids != tuple(sorted(ids)):
+            raise ValueError("Expected chronological Active IDs for local time")
+        order = torch.arange(len(ids), device="cpu")
     crop = crop.to(active)
     state = model.spatial_state([crop], [bank.box], canvas_size=bank.canvas_size, fps=bank.fps, frame_ids=order)
     generated = state.denoise_mask.tensor.squeeze(-1).bool()
     tokens = torch.where(generated.unsqueeze(-1), model.patchify(active), state.clean_latent)
     actual, keyframes = state.positions, state.keyframes_mask
 
-    # Rank by real time without permuting caller tensors. Only a true L0 has
-    # the causal one-RGB-frame cell. Non-initial windows use consecutive full cells.
-    ranks = order.argsort().argsort() + int(0 not in ids)
-    relative, _ = model.positions(active, bank.fps, frame_ids=ranks)
+    if packed_stage1 or local_time:
+        relative = actual
+    else:
+        # Legacy dual-clock checkpoints reserve the one-RGB-frame cell for the true L0.
+        ranks = order.argsort().argsort() + int(0 not in ids)
+        relative, _ = model.positions(active, bank.fps, frame_ids=ranks)
     size = active.shape[-2] * active.shape[-1]
     ranges = {i: (j * size, (j + 1) * size) for j, i in enumerate(ids)}
     # LTX Flexible uses flow sigma directly before the model's own timestep
@@ -119,12 +155,17 @@ def prepare_joint_input(
         ):
             raise ValueError("Memory must describe the same window and latent channels")
         if memory.token_count:
+            if local_time:
+                stride = time_stride if time_stride is not None else (ids[1] - ids[0] if len(ids) > 1 else 0)
+                memory = _local_memory(memory, ids, stride, relative[0, 0, ::size], bank.scale_factors.time / bank.fps)
             tokens = torch.cat((tokens, memory.tokens.to(tokens)), dim=1)
             actual = torch.cat((actual, memory.positions.to(actual)), dim=2)
             timesteps = timesteps.pad_tokens(memory.token_count)
             generated = torch.nn.functional.pad(generated, (0, memory.token_count))
             keyframes = torch.nn.functional.pad(keyframes, (0, 0, 0, memory.token_count))
-    return JointInput(tokens, ranges, relative, actual, keyframes, timesteps, generated, active.shape, memory)
+    return JointInput(
+        tokens, ranges, relative, actual, keyframes, timesteps, generated, active.shape, memory, local_time
+    )
 
 
 @dataclass(frozen=True)
@@ -237,8 +278,8 @@ def _run_utility_blocks(net, args, plan, kernels, mode, override, summary, profi
     count = int(layout.valid.sum()) * len(blocks)
     if override is not None and override.shape != valid.shape:
         raise ValueError("Bias intervention must match [blocks,1,active_tokens,groups]")
-    if mode not in ("measurement", "revision"):
-        raise ValueError("Expected measurement or revision for memory utility")
+    if mode not in ("joint", "revision"):
+        raise ValueError("Expected joint training or revision for memory utility")
     if count == 0 or (mode == "revision" and cfg["beta"] == 0 and override is None and not return_aux):
         prediction = _run_video_blocks(net, args)
         if not return_aux:
@@ -349,13 +390,17 @@ def forward_with_memory(
     """Use pinned LTX preprocessing, native checkpointed blocks and the original output head."""
     prep = net.video_args_preprocessor
     args = prep.prepare(video, None)
-    rel = prep._prepare_positional_embeddings(
-        window.relative_positions.to(video.latent.device),
-        prep.inner_dim,
-        prep.max_pos,
-        prep.use_middle_indices_grid,
-        prep.num_attention_heads,
-        video.latent.dtype,
+    rel = (
+        args.positional_embeddings
+        if window.local_time
+        else prep._prepare_positional_embeddings(
+            window.relative_positions.to(video.latent.device),
+            prep.inner_dim,
+            prep.max_pos,
+            prep.use_middle_indices_grid,
+            prep.num_attention_heads,
+            video.latent.dtype,
+        )
     )
     mem = window.memory
     if mem is None or not mem.token_count:
@@ -372,6 +417,7 @@ def forward_with_memory(
         torch.cat(
             [window.sigmas[i].expand(end - start) for i, (start, end) in enumerate(window.active_ranges.values())]
         ),
+        shared_rope=window.local_time,
     )
     if plan.valid_count != video.latent.shape[1]:
         raise ValueError("Memory token ranges do not match the input sequence")

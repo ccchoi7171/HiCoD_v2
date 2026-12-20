@@ -20,6 +20,7 @@ def training_pair(
     *,
     memory: MemoryInput | None = None,
     active_only: bool = False,
+    local_time: bool = False,
 ) -> tuple[JointInput, Tensor]:
     """Mix each active frame at its own sigma and mask the velocity target to generated cells."""
     if (
@@ -33,8 +34,8 @@ def training_pair(
         raise ValueError("Invalid active frame indices")
     if not noise.is_floating_point():
         raise ValueError("Expected floating point noise")
-    # Packed Stage 1 inputs already follow the selected original IDs. Keep
-    # those IDs for positions even when there is no dense timeline in memory.
+    # Packed targets already follow the selected IDs. Never index this short
+    # tensor with original video offsets, even for a nonzero start.
     if active_only:
         if gt.shape[1] != len(ids):
             raise ValueError("Packed GT must contain exactly the requested active IDs")
@@ -49,7 +50,9 @@ def training_pair(
     # LTX Flexible flow interpolation and velocity, broadcast over space only.
     levels = sigmas.to(device=noise.device, dtype=torch.float32).view(1, 1, -1, 1, 1)
     active = ((1 - levels) * clean + levels * noise).to(noise.dtype)
-    window = prepare_joint_input(model, bank, active, ids, sigmas, memory, active_only=active_only)
+    window = prepare_joint_input(
+        model, bank, active, ids, sigmas, memory, active_only=active_only, local_time=local_time
+    )
     target = model.patchify(noise - clean).to(window.tokens.device)
     return window, target.masked_fill(~window.generation_mask[:, : window.active_count, None], 0)
 

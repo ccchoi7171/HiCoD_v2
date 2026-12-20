@@ -15,7 +15,7 @@ from torch import Tensor
 
 from training.masking import sample_mask
 
-MODES = ("independent", "same", "pure")
+MODES = ("mixed", "pure")
 
 
 @lru_cache(maxsize=256)
@@ -29,31 +29,35 @@ def sample_active(
     k: int,
     *,
     long: bool,
-    minimum: int = 16,
+    minimum: int = 2,
     repeat: int = 0,
     repeats: int = 1,
 ) -> tuple[int, ...]:
-    """Return original IDs in a contiguous valid prefix. Repeats are zero-based."""
-    if type(k) is not int or type(length) is not int or not 2 <= k <= length:
-        raise ValueError(f"Expected 2 <= active_count={k} <= valid length={length}")
-    if type(minimum) is not int or minimum < 1:
-        raise ValueError("long_min_stride must be a positive integer")
+    """Return valid source-latent IDs. Long repeats stratify the inverse-stride CDF."""
+    if type(k) is not int or type(length) is not int or k != 16 or length < k:
+        raise ValueError(f"Stage 1 requires active_count=16 and valid length >= 16, got {k=} and {length=}")
+    if type(minimum) is not int or minimum < 2:
+        raise ValueError("long_min_stride must be an integer >= 2")
     if type(repeats) is not int or type(repeat) is not int or not 0 <= repeat < repeats:
         raise ValueError(f"Invalid zero-based repeat {repeat} of {repeats}")
+    if not long:
+        if length != k:
+            raise ValueError(f"Short Stage 1 requires exactly {k} valid latents, got {length}")
+        return tuple(range(k))
     upper = (length - 1) // (k - 1)
-    if long:
-        lower = minimum if minimum <= upper else 1
-        cdf = _stride_cdf(lower, upper)
-        u = (repeat + rng.random()) / repeats
-        stride = lower + bisect_right(cdf, u * cdf[-1], hi=len(cdf) - 1)
-    else:
-        stride = rng.randint(1, upper)
-    start = rng.randrange(length - (k - 1) * stride)
+    if upper < minimum:
+        raise ValueError(f"Long clip has no valid stride in [{minimum}, {upper}]")
+    cdf = _stride_cdf(minimum, upper)
+    u = (repeat + rng.random()) / repeats
+    stride = minimum + bisect_right(cdf, u * cdf[-1])
+    stride = min(stride, upper)
+    max_start = length - 1 - (k - 1) * stride
+    start = rng.randint(0, max_start)
     return tuple(start + i * stride for i in range(k))
 
 
 def sample_sigmas(rng: random.Random, k: int, probabilities: dict, *, mode: str | None = None) -> tuple[str, Tensor]:
-    """Choose one mode per sample and reserve the exact upper endpoint for insertion."""
+    """Draw Flowception-style mixed times, optionally replacing 1..K entries by pure noise."""
     if type(k) is not int or k < 2:
         raise ValueError("active_count must be an integer >= 2")
     if (
@@ -66,18 +70,42 @@ def sample_sigmas(rng: random.Random, k: int, probabilities: dict, *, mode: str 
         mode = rng.choices(MODES, weights=[probabilities[m] for m in MODES])[0]
     if mode not in MODES:
         raise ValueError(f"Unknown noise mode {mode!r}")
-    # Every point on this open grid is exactly FP32. LTX scales it in FP32
-    # before AdaLN, casting only the projected sin/cos features to BF16.
-    levels = [rng.randrange(1, 1 << 24) / (1 << 24) for _ in range(1 if mode == "same" else k)]
-    if mode == "same":
-        levels *= k
-    elif mode == "pure":
-        levels[rng.randrange(k)] = 1.0
-    return mode, torch.tensor(levels, dtype=torch.float32, device="cpu")
+    generator = torch.Generator(device="cpu").manual_seed(rng.getrandbits(63))
+    tau = 2.0 * torch.rand((), device="cpu", dtype=torch.float32, generator=generator)
+    lower = (1.0 - tau).clamp_min(0.0)
+    upper = (2.0 - tau).clamp_max(1.0)
+    levels = lower + (upper - lower) * torch.rand(k, device="cpu", dtype=torch.float32, generator=generator)
+    if mode == "pure":
+        count = int(torch.randint(1, k + 1, (), device="cpu", generator=generator))
+        indices = torch.randperm(k, device="cpu", generator=generator)[:count]
+        levels[indices] = 1.0
+    return mode, levels
+
+
+def mask_geometry(mask: dict) -> tuple[int, int, int, int]:
+    """Canonical geometry key. The observed rectangle fully determines the binary mask."""
+    return tuple(mask["bbox_latent"])
+
+
+def sample_draw_mask(seed: str, repeat: int, config: dict, *, distinct_repeats: bool) -> dict:
+    """Replayably resample a Long repeat until its actual grid geometry is unique."""
+    if type(repeat) is not int or repeat < 0:
+        raise ValueError("repeat must be a nonnegative integer")
+    seen: set[tuple[int, int, int, int]] = set()
+    for draw in range(repeat + 1):
+        for attempt in range(10_000):
+            mask = sample_mask(random.Random(f"mask/{seed}/{draw}/{attempt}"), config)
+            geometry = mask_geometry(mask)
+            if not distinct_repeats or geometry not in seen:
+                seen.add(geometry)
+                break
+        else:
+            raise RuntimeError("Could not sample distinct Long mask geometry")
+    return mask
 
 
 def sample_noise(shape: tuple[int, ...], generator: torch.Generator) -> Tensor:
-    """Give every [B,C,K,H,W] element an independent draw even in same-sigma mode."""
+    """Give every [B,C,K,H,W] element an independent Gaussian draw."""
     return torch.randn(shape, device=generator.device, dtype=torch.float32, generator=generator)
 
 
@@ -109,44 +137,66 @@ def _record_mask(masks: dict, mask: dict) -> None:
 
 
 def simulate(cfg: dict, count: int) -> dict:
-    """Alternate Short and Long probes. Cycle real length boundaries once per Long repeat group."""
+    """Probe the pre-split 20:9 draw ratio with three representative Long lengths."""
     if type(count) is not int or count < 1:
         raise ValueError("Simulation requires a positive integer sample count")
-    k, repeats, minimum = cfg["active_count"], cfg["long_repeats"], cfg["long_min_stride"]
+    k, repeats, minimum = (
+        cfg["active_count"],
+        cfg["long_repeats"],
+        cfg["long_min_stride"],
+    )
     if type(repeats) is not int or repeats < 1:
         raise ValueError("long_repeats must be a positive integer")
     rng = random.Random(cfg["seed"])
-    generator = torch.Generator(device="cpu").manual_seed(cfg["seed"])
     modes: Counter[str] = Counter()
+    pure_counts: Counter[int] = Counter()
     pure_positions = [0] * k
     gaps: dict[str, list[float]] = {mode: [] for mode in MODES}
     temporal: dict[str, dict] = {}
     strides: set[int] = set()
+    geometries: set[tuple[int, int, int, int]] = set()
+    duplicate_masks = 0
     masks: dict[str, dict] = {}
-    targets, actuals, same_noise = [], [], []
+    targets, actuals = [], []
     for i in range(count):
-        long = bool(i % 2)
-        group, repeat = divmod(i // 2, repeats)
+        cycle, slot = divmod(i, 20 + 3 * repeats)
+        long = slot >= 20
+        group, repeat = divmod(slot - 20, repeats) if long else (slot, 0)
         length = (360, 189, 366)[group % 3] if long else 16
         ids = sample_active(rng, length, k, long=long, minimum=minimum, repeat=repeat, repeats=repeats)
         stride = ids[1] - ids[0]
         key = f"long_{length}" if long else "short_16"
         stats = temporal.setdefault(
             key,
-            {"strides": Counter(), "fallbacks": 0, "last_hits": 0, "duplicate_strides": 0},
+            {
+                "strides": Counter(),
+                "starts": Counter(),
+                "last_hits": 0,
+                "duplicate_strides": 0,
+            },
         )
         if ids[0] < 0 or ids[-1] >= length or stride < 1 or ids != tuple(ids[0] + j * stride for j in range(k)):
             raise ValueError(f"Invalid grid or padding in {key}: {ids}")
         stats["strides"][stride] += 1
-        stats["fallbacks"] += long and (length - 1) // (k - 1) < minimum
+        stats["starts"][ids[0]] += 1
         stats["last_hits"] += ids[-1] == length - 1
         if long:
             if repeat == 0:
                 strides.clear()
+                geometries.clear()
             stats["duplicate_strides"] += stride in strides
             strides.add(stride)
 
-        mask = sample_mask(rng, cfg["spatial_mask"])
+        mask = sample_draw_mask(
+            f"simulate/{cfg['seed']}/{cycle}/{key}/{group}",
+            repeat,
+            cfg["spatial_mask"],
+            distinct_repeats=long,
+        )
+        if long:
+            geometry = mask_geometry(mask)
+            duplicate_masks += geometry in geometries
+            geometries.add(geometry)
         _record_mask(masks, mask)
         targets.append(mask["target_generation_ratio"])
         actuals.append(mask["actual_generation_ratio"])
@@ -155,26 +205,23 @@ def simulate(cfg: dict, count: int) -> dict:
         modes[mode] += 1
         gaps[mode].append(max(levels) - min(levels))
         if mode == "pure":
-            pure_positions[levels.index(1.0)] += 1
-        elif mode == "same":
-            same_noise.append(sample_noise((1, 8, k, 1, 1), generator).view(8, k))
-
-    correlation = None
-    if same_noise:
-        corr = torch.corrcoef(torch.cat(same_noise).T)
-        correlation = corr.fill_diagonal_(0).abs().max().item()
+            positions = (sigmas == 1).nonzero().flatten().tolist()
+            pure_counts[len(positions)] += 1
+            for position in positions:
+                pure_positions[position] += 1
     return {
         "seed": cfg["seed"],
         "samples": count,
         "active_count": k,
         "long_repeats": repeats,
         "long_min_stride": minimum,
+        "long_repeat_duplicate_masks": duplicate_masks,
         "temporal": temporal,
         "noise_probabilities": cfg["noise_probabilities"],
         "modes": modes,
+        "pure_counts": pure_counts,
         "pure_positions": pure_positions,
         "mean_sigma_gap": {m: fmean(g) for m, g in gaps.items() if g},
-        "same_epsilon_max_abs_correlation": correlation,
         "masks": masks,
         "mask_probabilities": cfg["spatial_mask"]["probabilities"],
         "area": {

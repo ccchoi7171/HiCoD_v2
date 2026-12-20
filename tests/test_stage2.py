@@ -16,10 +16,10 @@ from hicod.correction import install_corrections, sparse_attention_scores
 from hicod.denoising import training_pair
 from hicod.dit import CorrectionAux, predict_joint
 from hicod.memory import ObservationMemoryBank, build_observation_memory
+from hicod.schedule import timeline_point
 from models import ltx
 from training.stage2.matching import AA, AM, MatchLabels
 from training.stage2.objective import correction_losses, relation_loss
-from training.stage2.sampling import plan_case
 
 CFG = {"margin": 0.5, "max_improvement": 0.4, "keep_tolerance": 0.1, "lambda_am": 1.0, "lambda_aa": 1.0}
 
@@ -301,16 +301,20 @@ def test_frozen_tiny_ltx_correction_only_updates_flip_wrong_pairs_and_preserve_g
 def test_global_schedule_and_sparse_ownership():
     from hicod.memory import select_memory
 
-    p = plan_case(350, 0, k=8)
-    assert p.ids == tuple(range(0, 225, 32))
-    assert len(p.global_ids) == 11
-    refs = select_memory(p.global_ids, p.ids, num_frames=350, sparse=True)
+    def point(step):
+        return timeline_point(350, step, max_active=16, insertion_interval=8, denoising_steps=30)
+
+    p = point(0)
+    assert p.ids[:8] == tuple(range(0, 225, 32))
+    assert len(p.ids) == 11
+    refs = select_memory(p.ids, p.ids[:8], num_frames=350, sparse=True)
     assert set(refs[32]) & set(refs[64]) == {48}
-    assert sorted(i for i in set(refs[32] + refs[64]) if 32 < i < 64) == [33, 40, 48, 56, 63]
+    nearest, left, midpoint, right, last = sorted(i for i in set(refs[32] + refs[64]) if 32 < i < 64)
+    assert (nearest, midpoint, last) == (33, 48, 63) and 33 < left < 48 < right < 63
     assert 240 in refs[224]
-    assert plan_case(350, 8).sigmas[:2] == (62 / 70, 1)
-    assert plan_case(350, 40).sigmas[:2] == (30 / 70, 1)
-    assert plan_case(350, 69).sigmas[1] == 1 / 30
+    assert point(8).sigmas[:2] == (62 / 70, 1)
+    assert point(40).sigmas[:2] == (30 / 70, 1)
+    assert point(69).sigmas[1] == 1 / 30
 
 
 def test_dense_dual_rope_oracle():

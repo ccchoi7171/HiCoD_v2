@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import random
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -177,6 +178,7 @@ def select_memory(
     num_frames: int,
     clip_radius: int | None = None,
     sparse: bool = False,
+    rng: random.Random | None = None,
 ) -> dict[int, tuple[int, ...]]:
     """Map each window active to its nearest inactive frames between global actives.
 
@@ -212,18 +214,30 @@ def select_memory(
         if active[0] != 0:
             refs[active[0]][:0] = range(active[0] - clip_radius, active[0])
         refs[active[-1]].extend(range(active[-1] + 1, active[-1] + clip_radius + 1))
+    if rng is not None and not sparse:
+        raise ValueError("rng is only used for selective sparse Memory")
     if sparse:
+        chooser = rng if rng is not None else random
         selected: dict[int, list[int]] = {}
         for owner, frames in refs.items():
             keep: list[int] = []
             for side in (-1, 1):
-                candidates = [j for j in frames if (j - owner) * side > 0]
+                candidates = sorted(
+                    (j for j in frames if (j - owner) * side > 0),
+                    key=lambda j: abs(j - owner),
+                )
                 if not candidates:
                     continue
-                radius = max(abs(j - owner) for j in candidates)
-                distances = {1, max(1, radius // 2), radius}
-                keep.extend(j for j in candidates if abs(j - owner) in distances)
-            selected[owner] = sorted(keep)
+                # The ownership boundary is the next insertion point. Preserve
+                # the closest observation, sample one strictly intermediate
+                # observation, and preserve the boundary itself. Degenerate
+                # short intervals naturally collapse after deduplication.
+                nearest, insertion = candidates[0], candidates[-1]
+                intermediate = candidates[1:-1]
+                keep.extend((nearest, insertion))
+                if intermediate:
+                    keep.append(chooser.choice(intermediate))
+            selected[owner] = sorted(set(keep))
         refs = selected
     return {i: tuple(frames) for i, frames in refs.items()}
 
@@ -255,7 +269,8 @@ class MemoryInput:
     """Ranges are half-open offsets into this memory sequence only.
 
     Frame indices, distances and kernels share the same chronological order.
-    Positions are absolute (seconds, y pixels, x pixels), as for active latents.
+    Positions start in original seconds and canvas pixels. The v3 joint input
+    remaps their time bounds to the same local clock as its Active tokens.
     """
 
     tokens: Tensor  # [1,N,C]
@@ -298,23 +313,44 @@ def build_observation_memory(
     *,
     clip_radius: int | None = None,
     sparse: bool = False,
+    references: dict[int, tuple[int, ...]] | None = None,
 ) -> MemoryInput:
     """Compress on the bank device, then transfer only packed data to the target.
 
     Depth labels the layout. Its nominal stride 2**depth never overrides the
     supplied global indices, including after nonuniform active insertions.
     """
-    if depth is None and clip_radius is None:
+    if depth is None and clip_radius is None and references is None:
         raise ValueError("Only sampled training clips can omit depth")
     if depth is not None and (type(depth) is not int or depth < 0):
         raise ValueError("Depth must be a nonnegative integer")
-    refs = select_memory(
-        global_active_indices,
-        window_active_indices,
-        num_frames=memory_bank.num_frames,
-        clip_radius=clip_radius,
-        sparse=sparse,
-    )
+    if references is None:
+        refs = select_memory(
+            global_active_indices,
+            window_active_indices,
+            num_frames=memory_bank.num_frames,
+            clip_radius=clip_radius,
+            sparse=sparse,
+        )
+    else:
+        if clip_radius is not None or sparse:
+            raise ValueError("Preselected references cannot be resampled")
+        active = _indices(global_active_indices, memory_bank.num_frames)
+        window = _indices(window_active_indices, memory_bank.num_frames)
+        full = select_memory(active, window, num_frames=memory_bank.num_frames)
+        if set(references) != set(window):
+            raise ValueError("Preselected references must cover every window Active")
+        refs = {}
+        for owner in window:
+            frames = tuple(references[owner])
+            if (
+                any(type(j) is not int for j in frames)
+                or tuple(sorted(set(frames))) != frames
+                or not set(frames).issubset(full[owner])
+                or any(j in active or j not in memory_bank.id_to_offset for j in frames)
+            ):
+                raise ValueError("Preselected Memory violates ownership or packed-bank bounds")
+            refs[owner] = frames
     # Each owner is globally nearest. Shared midpoints have the same distance.
     distance = {j: abs(j - i) for i, frames in refs.items() for j in frames}
     indices = tuple(sorted(distance))

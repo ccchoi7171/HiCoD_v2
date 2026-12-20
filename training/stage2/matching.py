@@ -1,4 +1,4 @@
-"""Clean-latent pseudo labels for Stage 2 attention correction."""
+"""Legacy v1 correction test support. Joint Utility training never imports this matcher."""
 
 from __future__ import annotations
 

@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import copy
 import math
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -15,18 +18,33 @@ if TYPE_CHECKING:
     from hicod.attention import JointAttention
 
 
-def validate_utility(cfg: dict) -> None:
+_SignalRecorder = Callable[[Tensor, Tensor, Tensor, float], None]
+_SIGNAL_RECORDER: ContextVar[_SignalRecorder | None] = ContextVar("hicod_utility_signal_recorder", default=None)
+
+
+@contextmanager
+def utility_signal_recorder(recorder: _SignalRecorder) -> Iterator[None]:
+    """Install a draw-local observer without changing the Utility computation."""
+    token: Token = _SIGNAL_RECORDER.set(recorder)
+    try:
+        yield
+    finally:
+        _SIGNAL_RECORDER.reset(token)
+
+
+def validate_utility(cfg: dict, *, legacy: bool = False) -> None:
     fields = {
         "enabled",
         "blocks",
         "grouping",
         "width",
-        "measurement_probability",
         "loss_weight",
         "beta",
         "target_scale",
         "query_chunk",
     }
+    if legacy:
+        fields.add("measurement_probability")
     if not isinstance(cfg, dict) or set(cfg) != fields:
         raise ValueError(f"Expected exactly these utility fields: {sorted(fields)}")
     if type(cfg["enabled"]) is not bool or cfg["grouping"] not in ("split", "frame"):
@@ -42,12 +60,15 @@ def validate_utility(cfg: dict) -> None:
     for key in ("width", "query_chunk"):
         if type(cfg[key]) is not int or cfg[key] < 1:
             raise ValueError(f"utility.{key} must be a positive integer")
-    for key in ("measurement_probability", "loss_weight", "beta", "target_scale"):
+    numeric = (("measurement_probability",) if legacy else ()) + ("loss_weight", "beta", "target_scale")
+    for key in numeric:
         value = cfg[key]
         if type(value) not in (float, int) or not math.isfinite(value) or value < 0:
             raise ValueError(f"Invalid utility.{key}")
-    if cfg["measurement_probability"] > 1 or cfg["target_scale"] == 0:
-        raise ValueError("Expected probability in [0,1] and positive target_scale")
+    if legacy and cfg["measurement_probability"] > 1:
+        raise ValueError("Expected measurement_probability in [0,1]")
+    if cfg["target_scale"] == 0:
+        raise ValueError("Expected positive target_scale")
 
 
 def utility_bias(
@@ -62,8 +83,9 @@ def utility_bias(
 ) -> tuple[Tensor, Tensor]:
     """Use the *draw-wide* count across selected blocks, once per query/group, irrespective of heads.
 
-    At zero forward bias, dFM/db = g. The combined first derivative w.r.t. u is
-    2*lambda/N * (u + c*g), including for features shared with the direct FM path.
+    At the applied revision bias, dFM/db = g. The combined first derivative w.r.t. u is
+    2*lambda/N * (u + c*g). Predictor inputs are detached upstream so this
+    auxiliary signal cannot create another gradient route into DiT/LoRA features.
     The returned penalty is not an estimate of the numerical utility MSE.
     """
     if valid.shape != u.shape or valid.dtype != torch.bool:
@@ -71,13 +93,22 @@ def utility_bias(
     u = torch.where(valid, u if u.dtype == torch.float64 else u.float(), 0.0)
     if not torch.isfinite(u).all():
         raise FloatingPointError("Non-finite valid utility")
+    revision = beta * u.tanh()
     if mode == "revision":
-        return beta * u.tanh(), u.new_zeros(())
-    if mode != "measurement":
+        return revision, u.new_zeros(())
+    if mode != "joint":
         raise ValueError("Unknown utility mode")
-    n = valid.sum().clamp_min(1) if count is None else count
-    weight = loss_weight / torch.as_tensor(n, dtype=u.dtype, device=u.device).clamp_min(1)
-    return (2 * target_scale * weight) * (u - u.detach()), weight * u.square().sum()
+    if isinstance(count, int) and count < 0:
+        raise ValueError("Utility count cannot be negative")
+    n = valid.sum() if count is None else count
+    denominator = torch.as_tensor(n, dtype=u.dtype, device=u.device).clamp_min(1)
+    weight = loss_weight / denominator
+    supervised = (2 * target_scale * weight) * (u - u.detach())
+    applied = revision.detach() + supervised
+    recorder = _SIGNAL_RECORDER.get()
+    if recorder is not None:
+        recorder(u, applied, valid, target_scale)
+    return applied, weight * u.square().sum()
 
 
 @dataclass(frozen=True)
@@ -195,7 +226,7 @@ class UtilityPredictor(nn.Module):
 
 
 def install_utilities(net: nn.Module, cfg: dict) -> nn.ModuleDict:
-    validate_utility(cfg)
+    validate_utility(cfg, legacy="measurement_probability" in cfg)
     if getattr(net, "hicod_corrections", None):
         raise ValueError("Cannot combine legacy correction and utility on the same transformer")
     if hasattr(net, "hicod_utilities"):
@@ -241,7 +272,9 @@ class UtilityRuntime:
     mass: dict | None = None
 
     def apply(self, q: Tensor, k: Tensor, v: Tensor) -> Tensor:
-        u = self.predictor(q, k, v, self.layout, self.summary)
+        # Utility supervision owns the predictor path. The original q/k/v still
+        # feed attention and retain the normal FM gradient into the DiT/LoRA.
+        u = self.predictor(q.detach(), k.detach(), v.detach(), self.layout, self.summary)
         valid = self.layout.valid
         bias, penalty = utility_bias(
             u,

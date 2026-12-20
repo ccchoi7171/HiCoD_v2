@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import random
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import av
@@ -18,9 +19,19 @@ from models.ltx import LTXVideo
 from training.data import read_conditions
 from training.masking import sample_mask
 from training.objective import joint_loss, training_context
-from training.observation import CLIP_LATENTS, STRIDE, ActiveCrop, encode_active_crops, read_active_crops
+from training.observation import (
+    STRIDE,
+    ActiveCrop,
+    encode_active_crops,
+    read_active_crops,
+)
 from training.stage1.index import Sample
-from training.stage1.sampling import sample_active, sample_noise, sample_sigmas
+from training.stage1.sampling import (
+    sample_active,
+    sample_draw_mask,
+    sample_noise,
+    sample_sigmas,
+)
 
 
 def timestamp(device: torch.device, profile: bool) -> float:
@@ -88,7 +99,8 @@ def inspect_contents(samples: list[Sample], cfg: dict, *, selected: bool) -> lis
         probes.extend(rows[:5])
         if subset == "longvideos" and len(rows) > 5:
             # Without a catalog, only MP4 headers are needed to find the length boundaries.
-            lengths = {s: _frame_count(s) for s in rows}
+            with ThreadPoolExecutor(max_workers=4) as readers:
+                lengths = dict(zip(rows, readers.map(_frame_count, rows), strict=True))
             rows.sort(key=lengths.__getitem__)
             probes.extend((rows[0], rows[-1]))
             for candidate in (
@@ -135,7 +147,10 @@ class Example:
 
     def pair(self, model: LTXVideo, cfg: dict, mode: str | None = None) -> tuple[JointInput, Tensor]:
         name, levels = sample_sigmas(
-            random.Random(f"sigma/{self.seed}/{mode}"), len(self.ids), cfg["noise_probabilities"], mode=mode
+            random.Random(f"sigma/{self.seed}"),
+            len(self.ids),
+            cfg["noise_probabilities"],
+            mode=mode,
         )
         sigmas = levels.tolist()
         self.info.update(mode=name, sigmas=sigmas, sigma_gap=max(sigmas) - min(sigmas))
@@ -155,33 +170,26 @@ class Decoded:
 
 
 @torch.no_grad()
-def read_draw(sample: Sample, cfg: dict, *, epoch: int, repeat: int, short_stride: bool = False) -> Decoded:
+def read_draw(sample: Sample, cfg: dict, *, epoch: int, repeat: int) -> Decoded:
     """Use epoch -1 for validation. Each random stream is local to a replayable draw."""
     tick = time.perf_counter()
     sample.assert_unchanged()
-    seed = f"{cfg['seed']}/{epoch}/{sample.subset}/{sample.id}/{repeat}"
-    meta = sample_mask(random.Random("mask/" + seed), cfg["spatial_mask"])
+    base_seed = f"{cfg['seed']}/{epoch}/{sample.subset}/{sample.id}"
+    seed = f"{base_seed}/{repeat}"
+    long = sample.subset == "longvideos"
+    meta = sample_draw_mask(base_seed, repeat, cfg["spatial_mask"], distinct_repeats=long and epoch >= 0)
     meta["sample_id"] = sample.id
     gt, frames, valid = _read_gt(sample)
     k, minimum = cfg["active_count"], cfg["long_min_stride"]
-    long = sample.subset == "longvideos"
-    # A paired Long control has Short's uniform stride support but can start anywhere in Long.
-    rng = random.Random(f"time/{seed}/{short_stride}")
-    if short_stride:
-        upper = (min(CLIP_LATENTS, valid) - 1) // (k - 1)
-        stride = rng.randint(1, upper)
-        start = rng.randrange(valid - (k - 1) * stride)
-        ids = tuple(start + j * stride for j in range(k))
-    else:
-        ids = sample_active(
-            rng,
-            valid,
-            k,
-            long=long,
-            minimum=minimum,
-            repeat=repeat,
-            repeats=cfg["long_repeats"] if long and epoch >= 0 else 1,
-        )
+    ids = sample_active(
+        random.Random(f"time/{seed}"),
+        valid,
+        k,
+        long=long,
+        minimum=minimum,
+        repeat=repeat,
+        repeats=cfg["long_repeats"] if long and epoch >= 0 else 1,
+    )
     selected = gt.index_select(1, torch.tensor(ids))
     if not torch.isfinite(selected).all():
         raise ValueError(f"{sample.latent}: nonfinite GT at {ids}")
@@ -201,8 +209,6 @@ def read_draw(sample: Sample, cfg: dict, *, epoch: int, repeat: int, short_strid
         "valid": valid,
         "ids": ids,
         "stride": ids[1] - ids[0],
-        "short_control": short_stride,
-        "fallback": long and not short_stride and (valid - 1) // (k - 1) < minimum,
         "mask_type": meta["mask_type"],
         "bbox": meta["bbox_latent"],
         "area": meta["actual_generation_ratio"],
@@ -215,7 +221,11 @@ def read_draw(sample: Sample, cfg: dict, *, epoch: int, repeat: int, short_strid
 
 @torch.no_grad()
 def prepare(
-    model: LTXVideo, draw: Decoded, *, empty_prompt: tuple[Tensor, Tensor] | None, profile: bool = False
+    model: LTXVideo,
+    draw: Decoded,
+    *,
+    empty_prompt: tuple[Tensor, Tensor] | None,
+    profile: bool = False,
 ) -> Example:
     """Encode only after CPU selection, keeping the frozen modules on the model thread."""
     meta, info = draw.metadata, draw.info
@@ -239,7 +249,10 @@ def prepare(
     noise = sample_noise((1, *draw.gt.shape), generator)
     gt = draw.gt.to(model.device)
     if profile:
-        info.update(vae_s=encoded - tick, conditioning_s=timestamp(model.device, profile) - encoded)
+        info.update(
+            vae_s=encoded - tick,
+            conditioning_s=timestamp(model.device, profile) - encoded,
+        )
     return Example(bank, info["ids"], gt, noise, text, draw.seed, info)
 
 

@@ -1,223 +1,183 @@
-# Stage 2 training and evaluation
+# Stage 2 joint Utility training
 
-Stage 2 continues a Stage 1 video LoRA. A small predictor estimates how
-changing each permitted source group's attention logit would affect the
-current window's generated-region flow loss. Each draw chooses Measurement
-or Revision and makes one DiT prediction and one ordinary backward. The
-direct observation K/V path stays active in both modes.
+[Stage 2](../configs/stage2.yaml) continues the Stage 1 LoRA on the frozen
+LTX-2.5 video backbone. A small predictor estimates the local value of adding
+logit mass to a permitted reference. The same attention pass uses that value
+for denoising and supplies its supervision.
 
-## Before training
+## Inputs and sampling
 
-Run commands from the checkout root. Paths passed to the project are relative
-to that root. Follow the [data guide](training.md#datasets) and keep the same
-source groups and validation IDs across stages. The default four roots are
-`dataset/videos`, `dataset/captions`, `cache/videos` and `cache/captions`.
-Each contains `121f` and `longvideos`. A filename cannot prove that two
-UUID-only clips came from different originals. Supply the same verified
-`data.groups` or manifest to both stages when that information is available.
+Use the [same four directories and original-video split as Stage 1](training.md#datasets).
+The [runner](../training/stage2/runner.py) compares held-out file identities
+recorded in the Stage 1 adapter when available. For a fresh training run keep
+the Stage 1 `split.json` beside the adapter. It records the train and test
+memberships as well. Keep file modification times when migrating.
+All CLI paths are relative to the HiCoD root.
+
+- Each epoch uses every eligible Long MP4 once. Clips with the same original
+  source ID always stay in the same split. Shuffle a fixed pool of Short
+  originals and rotate through it, wrapping only after exhaustion. The Short
+  count is 0.25 times the Long count rounded half up, capped at the available
+  Short pool. Shuffle the selected originals together each epoch.
+- The [sampler](../training/stage2/sampling.py) packs 16 Active latents.
+  A 121-frame Short uses IDs 0 through 15, no Memory and FM only. For a Long
+  with T unpadded latents, choose a uniform even stride s from 2 through
+  min(16, floor((T−1)/15)) and a uniform start in [0,T−1−15s].
+  This training cap also applies to fixed validation draws. The inference
+  schedule can still use larger strides.
+- Choose the new parity independently. The eight new positions share q,
+  uniform inside (0,1) with probability 0.8 and exactly 1 with probability 0.2.
+  Each old position independently uses rᵢ q for an open-uniform rᵢ. The FP32
+  table reserves zero for observed and Memory tokens. Gaussian noise is
+  independent across positions. The prompt uses the inference preset's
+  text AdaLN sigma, 0.5. Inference steps and depths never set training noise.
+- Both phases use the Stage 1 spatial-mask distribution on the 768 canvas.
+  All 16 Active frames share the same observed RGB crop. The generated area
+  spans 25–75%. Training resamples each epoch. Validation fixes the draw
+  by original ID and seed, disables caption dropout and uses epoch −1.
+
+### Selective Memory and local time
+
+For each side of each Active, select the nearest available inactive, a
+uniform random observation strictly between nearest and midpoint if possible,
+and the next insertion midpoint. An exact midpoint is shared by its owners.
+Deduplicate before reading RGB and reuse the same reference map for packing.
+Current new Active frames and future midpoints are disjoint.
+
+[Data loading](../training/stage2/active.py) maps the CPU GT cache and gathers
+16 slices before checking finite values or transferring GT. Channel-major
+storage, OS page size and readahead affect physical I/O. For observed inputs,
+[the crop encoder](../training/observation.py) decodes the union of causal
+intervals on the original frame grid. It keeps only observed RGB. Intervals
+can merge into a long contiguous span. VAE invocations are bounded to 337
+frames including up to 27 latent steps of history. Context can overlap across
+invocations. MP4 keyframe seeks may also decode extra frames. Targets never
+supply the observed tokens.
+
+[Memory pooling](../hicod/memory.py) uses the original latent distance.
+Distances 1, 2–3, 4–7, 8–15 and 16–31 select kernel widths 2, 4, 8, 16 and
+32 respectively. Windows use local Active ranks 0 through K−1. At stride 16,
+an observation 4 positions after the first Active has rank 0.25. Interpolate
+the adjacent LTX time bounds to retain Stage 1's causal first cell. The
+[inference schedule](architecture.md#hierarchical-inference) keeps variable
+windows, full Memory, existing insertion steps, noise schedule and blending.
+
+## One forward and backward
+
+The [predictor](../hicod/utility.py) uses detached normalized Q, grouped K/V,
+permitted Memory summaries, noise levels, signed distance, source type and
+compression. Its output layer starts at zero. The same Memory also contributes
+real K/V to [joint attention](../hicod/attention.py). The normal Q/K/V path
+retains its FM gradients. The default predictor uses zero-based block 23,
+width 32 and chunks of 128 queries. Source groups split observed and generated
+tokens of each Active and give each Memory frame its own group.
+
+Let N count valid generated-query/source-group pairs across all selected
+blocks in one draw. Exclude disallowed sources, empty groups, observed queries
+and padding. The count is independent of head count and chunking. For N > 0,
+with sg denoting stop-gradient and β, λ and c all 1 by default,
+
+```text
+b = sg(β tanh u) + (2λc/N)(u − sg(u))
+loss_train = loss_fm + (λ/N) Σ_valid u²
+g = ∂loss_fm / ∂b at the applied bias
+∂loss_train / ∂u = (2λ/N)(u + c g)
+```
+
+The predictor receives the same derivative as regression to sg(−c g).
+The squared term alone is a surrogate. Its numeric value differs from target
+MSE. The local gradient describes sensitivity at the applied bias. Measuring
+the finite effect of removing or changing a reference requires an explicit
+intervention. With N = 0, bypass Utility and train on masked FM alone.
+Normal training uses a single DiT pass and one backward per sample, with
+non-reentrant block recomputation for gradient checkpointing.
+
+## Checks and execution
+
+Run from the repository root with the LTX environment activated. These
+checks create no optimizer and publish no training output.
 
 ```bash
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONDONTWRITEBYTECODE=1
 python train.py --stage stage2 --check-data
 python train.py --stage stage2 --simulate 35000
-export PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1
+python train.py --stage stage2 --dry-run --stage1-adapter outputs/stage1/best.safetensors
+python -m unittest discover -s tests -p 'test_stage2*.py'
+python tests/test_stage2.py
 python tests/test_utility_math.py
 python tests/test_utility_ltx.py
-python tests/test_stage2.py  # v1 regression
+python tests/test_utility_signals.py
+python -m unittest discover -s tests -p 'test_mixed_lora.py'
+python -m unittest discover -s tests -p 'test_overfit.py'
 ```
 
-The inventory checks every quartet's names and status, then a bounded set of
-payloads. Without length metadata it scans Long MP4 headers for boundary
-cases. Training resolves missing frame counts on four CPU threads before
-loading the model and retains them only in process. Each draw still checks
-all four input file stamps and verifies the decoded frame count. The simulation uses synthetic lengths, including boundary cases.
-The CPU tests cover FP64 reference gradients, perturbations and small FP32
-LTX models with PEFT. Optimizer updates in these tests use only those tiny models.
+The simulation uses synthetic lengths including boundary cases. The inventory
+reports actual split counts and training budget. The default dry run checks one
+training original per subset. For isolated verification without a trained
+adapter, use `--allow-random-init` with `--dry-run` or `--validate` only.
+The verification preset uses [mixed video LoRA](training.md#stage-1).
+Training requires a matching Stage 1 adapter or a matching v3 resume pair.
+Older scalar adapters remain usable for inference.
 
-For a limited backward without a trained adapter, use the verification-only
-flag below. Named samples require `--allow-partial` and their original split.
-This example needs the named Long clip and its three matching files.
+### Training
+
+Use a single process on one GPU. Each forward processes one video in BF16.
+Accumulate four, averaging the actual size of the final partial group. AdamW
+uses constant rates of 1e−5 for LoRA and 1e−4 for Utility, weight decay 0.01 and
+a shared gradient norm cap of 1. The maximum is five epochs. HiCoD validates
+the Stage 1 targets, default rank and alpha, and both FFN overrides.
+
+On the first optimizer update, `utility_first_update` records the predictor
+norms, update norm, largest absolute change and number of changed parameters.
+Profiled Long samples also include `utility_signals`. A backward hook records
+the absolute local target at the applied bias and reverses the actual
+accumulation divisor for that sample. The output and bias statistics include
+the BF16 cast and its nonzero retention. The latter measures representability.
+Assess the numerical effect on attention separately with matched Q/K/V.
 
 ```bash
-for mode in measurement revision; do
-  python train.py --stage stage2 --dry-run --allow-random-init --allow-partial \
-    --sample longvideos/m6mRtshNxQw_0034227_0037827 --utility-mode "$mode" \
-    --case 32:8 --case 33:8 --case 32:16
-done
-python train.py --stage stage2 --validate --allow-random-init --validation-limit 1
+python train.py --stage stage2 --config configs/stage2.yaml \
+  --stage1-adapter outputs/stage1/best.safetensors
 ```
 
-Each case uses `STEP:K` or `STEP:K:WINDOW_INDEX:OFFSET`. K accepts a positive
-integer or `full`. Indices start at zero. A forced case must fit the real window.
-Dry runs clear gradients after each case. Verification creates no optimizer or
-run directory. Staging and partial inventory flags are restricted to verification.
+### Checkpoints and resume
 
-## Sampling and input
-
-[stage2.yaml](../configs/stage2.yaml) contains pilot values. The global
-timeline comes from the hierarchical section of [inference.yaml](../configs/inference.yaml).
-For T valid latents, initial depth D, insertion interval I and final length S,
-the last update ends at E = D × I + S. At step t in [0, E), frame i with birth
-depth b has sigma (E − t) / (b × I + S). The window is formed on the global
-Active IDs at the current depth. A partial window reduces context without
-changing birth, sigma, the depth threshold or global reference ownership.
-Training mixes each clean target with independent noise at that sigma. It
-does not roll out earlier predictions. The prompt sigma controls text AdaLN.
-
-1. Draw a source by weight, then an eligible state and a uniform eligible
-   original within it. Short is restricted to the last N steps at depth zero.
-2. At positive depth, choose the entry step with `entry_probability` when
-   progress steps exist. Otherwise use the available steps. Depth zero uses
-   separate entry, progress and late states.
-3. Draw a feasible K policy, a uniform compatible window and a uniform
-   consecutive offset. The full policy includes real short tails. Impossible
-   options are counted and eligible weights are renormalized. All-zero or
-   invalid weight groups fail. Each epoch draws with replacement.
-4. Build the union of Active and selected Memory IDs. Crop observed RGB first
-   and merge causal ranges with 27 latent frames of history. Keep original
-   time and crop bounds when packing. The full target stays on CPU and only
-   the selected Active targets move to the accelerator.
-
-For each permitted side of radius r > 0, sparse mode keeps the distinct
-distances 1, max(1, floor(r/2)) and r. Shared midpoints are packed once.
-Pooling uses the next power of two above distance and clips edge cells.
-At depth zero each Active retains its spatial observation and Memory is empty.
-Hierarchical inference uses all permitted Memory. Setting `memory: full` in
-the training configuration provides a full-context comparison.
-
-The pilot source weights allocate 20% to Short late draws (4,600 expected
-per epoch) and 80% to Long. Conditional Long weights allocate 10% each to
-depths 5 through 1 and depth-zero entry, 20% to progress and 20% to the
-last eight steps. Positive-depth entry probability is 0.25. The K policy
-mixes 8, 16 and full at 70%, 20% and 10% before feasibility filtering.
-For a future Stage 1 mixing experiment, use the same CPU `epoch_plans`
-or `plan_case` to select aligned `ids` and `sigmas`, then call the common
-`training_pair` with Active crops only and no temporal Memory. The existing
-Stage 1 sampler and mixture remain the defaults.
-
-## Gradient-supervised reference utility
-
-At the selected video self-attention blocks (pilot block 23, zero based),
-[UtilityLayout](../hicod/utility.py) assigns one group to every key. In
-`split` mode each Active time has observed and generated groups. The
-`frame` alternative uses one group per Active. Each packed Memory frame
-has its own group, even when shared by two owners. Invalid or empty groups,
-observed queries, Memory queries and padding never receive a shift.
-An Active with no Memory references keeps its original attention.
-
-The width-32 shared MLP takes normalized query features, group means of
-K and V, the mean of permitted Memory summaries, signed log time difference,
-source kind, log compression and query/source sigma. Observed and Memory
-source sigmas are zero. A mixed frame uses its mean token sigma. The last
-linear layer starts at zero. The predictor only sees current block inputs.
-Memory features can carry indirect information through preceding blocks.
-
-The native QK normalization and relationship-specific RoPE precede a
-single softmax over legal keys. Active-to-Active uses relative positions.
-All Memory relations use actual positions. [SDPA](../hicod/attention.py)
-gathers legal keys and adds a head-shared bias in query chunks of 128,
-keeping the original head scale. Storage for one expanded mask is
-`[1,1,chunk,legal_keys]`. The group tensors are FP32. CUDA BF16 casts the
-expanded mask at the SDPA boundary. The dense backend is for small tests.
-
-Let g be the partial derivative of the normalized per-draw flow loss F with
-respect to the group shift at zero. For one query, a group's g sums
-`p_j * dot(dF/dH, V_j - H)` over its keys and heads. Summing g over all
-permitted groups gives zero. A positive value of −g predicts improvement
-for an infinitesimal increase. A small group mass can attenuate this signal.
-
-* **Measurement** uses `b = 2 λ c (u − stopgrad(u)) / N` and
-  `loss_train = F(b) + λ sum(u²)/N` on valid pairs. N counts each
-  block/query/group once across the draw. At zero forward bias, the extra
-  derivative is `2 λ (u + c g) / N`. This matches the first derivative of
-  the explicit MSE against a frozen −c g, including through shared LoRA
-  features. Its scalar value differs. The training log separates
-  `loss_fm`, `weighted_u2` and `loss_train`. Only explicit diagnostics
-  compute `utility_mse`.
-* **Revision** uses `b = β tanh(u)` and `loss_train = F(b)`. The actual
-  attention shift trains the predictor and LoRA. Inference and validation
-  use Revision. `beta: 0` bypasses the shift. `enabled: false` omits the
-  predictor from a new run. Empty Memory or zero valid pairs use FM alone.
-
-The pilot samples Measurement with probability 0.5 on Memory draws from a
-deterministic draw seed. `loss_weight` (λ), `beta` (β) and `target_scale`
-(c) start at 1. Fixed positive c changes target units and scales only the
-Measurement bias coefficient. Choose it jointly with β. Inspect gradient
-norms, zero fractions and quantiles before increasing it. External gradient
-accumulation divides the whole scalar once. Checkpoint replay returns
-auxiliary tensors explicitly and never adds a second penalty.
-
-## Training and checkpoints
-
-Review the source and depth weights, K mixture, late length, block IDs, grouping,
-MLP width, mode probability, λ, c, β, learning rates, accumulation, validation
-budget and epoch count before starting. The pilot uses 23,000 draws, one
-video per microbatch and accumulation 4 for 5,750 updates per epoch. A final
-short group divides by its actual size. The best checkpoint minimizes mean
-held-out Revision generated-region flow loss. The constant learning-rate scheduler,
-optimizer, RNG, cursor and data signature are in the paired `.pt` file.
-
-Set `STAGE1_ADAPTER` to a project-relative Stage 1 `.safetensors` path.
-Check it before choosing the training command. A fresh run requires an empty
-output directory. Stage 1 optimizer state stays separate.
+Save at the first completed optimizer update crossing each multiple of 5,000
+actual training samples. The counter continues across epoch boundaries. The
+number in `sample_000005001.safetensors`, for example, is the actual count.
+Every periodic and epoch-end save refreshes `last`. Each epoch end evaluates
+every held-out video once and refreshes `best` when
+`score = 0.2 × mean_short_FM + 0.8 × mean_long_FM` decreases. The 230 individual
+video records are in `samples` on the validation line in `train.jsonl`.
+The unweighted mean remains in `fm`. Both sources are required to compute
+a score. An explicit partial validation with a missing source reports null.
+The paired `.pt` contains the matching run ID, optimizer, scheduler, RNG,
+cursor, split fingerprint and history. Keep it with its adapter for resume.
+Use an empty output subdirectory to branch from a different checkpoint.
 
 ```bash
-python train.py --stage stage2 --stage1-adapter "${STAGE1_ADAPTER:?}" --dry-run
-python train.py --stage stage2 --stage1-adapter "${STAGE1_ADAPTER:?}" --validate --validation-limit 1
+python train.py --stage stage2 --resume outputs/stage2/last.safetensors
+python train.py --stage stage2 --validate --resume outputs/stage2/best.safetensors
 ```
 
-The following commands perform optimizer updates. Choose one per run.
+Validation reports mean per-video FM, Short/Long, old/new and noise-bin
+metrics, valid group counts, signed Utility and bias statistics by source
+type, and the surrogate separately. Target MSE remains null in ordinary
+validation. Only explicit diagnostic runs may evaluate additional controls
+or differentiate a frozen pass at the applied bias. A named held-out subset
+can bound the cost of diagnostic runs.
 
 ```bash
-# Start a fresh run
-python train.py --stage stage2 --stage1-adapter "${STAGE1_ADAPTER:?}" --output-dir outputs/stage2
-
-# Continue an interrupted run
-python train.py --stage stage2 --resume outputs/stage2/last.safetensors --output-dir outputs/stage2
+python train.py --stage stage2 --validate --resume outputs/stage2/best.safetensors \
+  --diagnose --contrast gradient --allow-partial --sample "longvideos/${HELD_OUT_ID:?}"
+python infer.py --pipeline hierarchical --checkpoint outputs/stage2/best.safetensors \
+  --input inputs/sample.mp4 --output outputs/hicod_stage2.mp4
 ```
 
-Use the same settings and matching checkpoint pair for resume. Preserve file
-timestamps when moving the data. Increase the total `--epochs` to continue
-past an already completed budget. To branch from a best checkpoint, use an
-empty output directory. A Stage 2 `.safetensors` stores LoRA, `utility.*` tensors and
-version 2 metadata for the predictor, base model and hierarchical schedule.
-Version 1 adapters remain available for legacy inference. The old
-`matching.py` and `objective.py` are isolated experiments. Loading checks all required
-weights and the hierarchical schedule. A LoRA-only adapter uses its old path.
-
-## Fixed validation and inference
-
-```bash
-CKPT=outputs/stage2/best.safetensors
-python train.py --stage stage2 --resume "$CKPT" --validate --validation-limit 2
-python train.py --stage stage2 --resume "$CKPT" --validate --validation-limit 1 --diagnose --contrast zero
-python infer.py --pipeline hierarchical --checkpoint "$CKPT" --input inputs/sample.mp4 --output outputs/stage2_demo.mp4
-```
-
-A checkpoint can evaluate a subset of the fixed validation originals recorded
-when training started. Zero as a limit requests all held-out originals. Keep
-the recorded policy and membership for comparisons. New and existing
-frames are grouped by birth within the current depth. Only its entry step
-inserts new frames. Standard validation is no-grad and restores RNG state.
-
-### Optional held-out interventions
-
-Use one `--contrast` with `--validate --diagnose` per invocation. These are
-additional, frozen predictions on the same window, text, noise and mask.
-No-memory windows skip the intervention. Choose a small validation limit.
-
-| Control | Only change | Interpretation |
-| --- | --- | --- |
-| `zero` | Set every valid bias to zero | Positive control-minus-normal FM favors the learned bias |
-| `shuffle` | Rotate whole Memory frames within identical compression and token shapes | Tests direct content at unchanged positions and ownership |
-| `summary` | Replace the explicit summary by the earliest permitted frame, or zero for a single reference | Keeps K/V and previous-block features. Tests only the explicit input |
-| `full` | Add omitted legal Memory while preserving common inputs | Measures the sparse-context approximation |
-| `new_observed`, `new_generated` | Add δ to one class of new keys for existing queries | Reports existing-frame FM at entry and progress. Requires split groups |
-| `gradient` | Use a zero leaf bias under a local grad-enabled context | Measures g, actual MSE, zero baseline, sign and rank. Parameters are frozen |
-| `perturb` | Probe both signs of δ at the strongest absolute gradients | Reports −δg and actual FM decreases, near-zero count and average-rank Spearman |
-
-`validation.probes` bounds the number of coordinates (two calls each).
-`validation.delta` is a logit shift. Perturbation uses a separate no-grad
-zero baseline to account for kernel differences. Near-zero values are
-excluded from sign and rank scores. Constant ranks give a null correlation.
-The reported mass profile samples one generated query per owner and block.
-These local diagnostics cannot establish long-rollout video quality.
+Other controls include `zero`, `shuffle`, `summary`, `full`, `perturb`,
+`new_observed` and `new_generated`. A v3 adapter permits changing
+`hierarchical.insertion_interval` for inference experiments. Version 1
+correction and version 2 Utility adapters retain their legacy inference
+contracts. Neither can resume joint training. Baseline cached-clip layout
+helpers, v1 labels and correction tests remain isolated from the v3 runner.

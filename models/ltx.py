@@ -31,6 +31,8 @@ from ltx_core.types import (
 from ltx_trainer import model_loader
 from torch import Tensor, nn
 
+from models.lora import MixedVideoLoRA, read_adapter_lora
+
 if TYPE_CHECKING:
     from ltx_core.text_encoders.gemma import EmbeddingsProcessor, LTXGemmaTextEncoder
     from ltx_core.tiling import TilingConfig
@@ -108,6 +110,7 @@ def stage2_metadata(metadata: dict[str, str]) -> dict | None:
     expected = {
         1: {"version", "base", "correction", "hierarchical", "loss"},
         2: {"version", "base", "hierarchical", "utility"},
+        3: {"version", "base", "hierarchical", "utility"},
     }.get(version)
     if expected is None or set(spec) != expected:
         raise ValueError("Invalid or unsupported HiCoD Stage 2 adapter")
@@ -147,7 +150,7 @@ def stage2_metadata(metadata: dict[str, str]) -> dict | None:
     else:
         from hicod.utility import validate_utility
 
-        validate_utility(spec["utility"])
+        validate_utility(spec["utility"], legacy=version == 2)
     return spec
 
 
@@ -194,6 +197,7 @@ class LTXVideo(nn.Module):
         *,
         device: str | torch.device | None = None,
         precision: str | None = None,
+        lora: dict | None = None,
     ) -> None:
         super().__init__()
         settings = yaml.safe_load(project_path(config).read_text())
@@ -201,6 +205,11 @@ class LTXVideo(nn.Module):
         self.base_identity = {k: cfg[k] for k in ("backbone", "revision", "patch_size", "model_path") if k in cfg}
         self.stage2_spec: dict | None = None
         self._strategy = settings.get("training_strategy", {})
+        self._video_lora = None
+        if lora is not None and ("ffn_rank" in lora or "ffn_alpha" in lora):
+            self._video_lora = MixedVideoLoRA.from_settings(lora)
+        elif lora is not None:
+            self._strategy["lora"].update(lora)
         self.model_path = project_path(cfg["model_path"])
         self.vae_path = project_path(cfg["video_vae_path"])
         self.text_path = project_path(cfg["text_encoder_path"])
@@ -245,7 +254,10 @@ class LTXVideo(nn.Module):
             "text_encoder_path": paths.text_encoder(),
             "video_vae_path": paths.video_vae(),
         }
-        return FlexibleStrategyConfig.model_validate({**self._strategy, "model": source})
+        cfg = FlexibleStrategyConfig.model_validate({**self._strategy, "model": source})
+        if self._video_lora is not None:
+            cfg = cfg.model_copy(update={"lora": self._video_lora})
+        return cfg
 
     @torch.inference_mode(False)
     def load_transformer(
@@ -254,6 +266,7 @@ class LTXVideo(nn.Module):
         train_lora: bool = False,
         loras: tuple[LoraPathStrengthAndSDOps, ...] = (),
         adapter_path: str | Path | None = None,
+        inherit_lora_rank: bool = False,
     ) -> nn.Module:
         """Choose a plain, trainable LoRA or fused model on first load. Reuse it on forward."""
         if self.transformer is not None:
@@ -270,7 +283,6 @@ class LTXVideo(nn.Module):
 
             cfg = self.strategy_config
             if adapter_path is not None:
-                from ltx_trainer.training_strategies.shared_config import LoraConfig
                 from safetensors import safe_open
 
                 with safe_open(project_path(adapter_path), framework="pt") as f:
@@ -278,11 +290,23 @@ class LTXVideo(nn.Module):
                 spec = stage2_metadata(metadata)
                 if spec and spec["base"] != self.base_identity:
                     raise ValueError("Stage 2 checkpoint requires the same base model")
+                if inherit_lora_rank and "hicod_lora" not in metadata:
+                    raise ValueError("Stage 2 requires Stage 1 LoRA metadata to inherit rank and alpha")
                 if "hicod_lora" in metadata:
-                    saved = LoraConfig.model_validate_json(metadata["hicod_lora"])
+                    saved = read_adapter_lora(metadata["hicod_lora"])
+                    if train_lora and inherit_lora_rank and cfg.lora is not None and self._video_lora is None:
+                        # Direct legacy callers may inherit scalar adapters. Configured runs require an exact match.
+                        expected = (
+                            saved
+                            if isinstance(saved, MixedVideoLoRA)
+                            else cfg.lora.model_copy(update={"rank": saved.rank, "alpha": saved.alpha})
+                        )
+                        cfg = cfg.model_copy(update={"lora": expected})
                     if train_lora and saved != cfg.lora:
                         raise ValueError("Resume requires the same LoRA configuration")
                     cfg = cfg.model_copy(update={"lora": saved})
+                elif self._video_lora is not None:
+                    raise ValueError("Mixed video LoRA requires a checkpoint with explicit rank and alpha metadata")
             if cfg.training_mode != "lora" or cfg.audio is not None or cfg.quantization is not None:
                 raise ValueError("Expected a video-only LoRA strategy with no quantization")
             strategy = FlexibleStrategy(cfg)
@@ -301,7 +325,8 @@ class LTXVideo(nn.Module):
             # checkpoint keys match the trainer without loading a second backbone.
             base.requires_grad_(False)
             base.set_gradient_checkpointing(train_lora and strategy.config.optimizer.gradient_checkpointing)
-            self.transformer = strategy._setup_lora(base)
+            lora = strategy.config.lora
+            self.transformer = lora.attach(base) if isinstance(lora, MixedVideoLoRA) else strategy._setup_lora(base)
             if adapter_path is not None:
                 from peft import set_peft_model_state_dict
                 from safetensors.torch import load_file
@@ -316,6 +341,8 @@ class LTXVideo(nn.Module):
                 set_peft_model_state_dict(base, state)
                 if not all(torch.equal(v.cpu(), weights[k]) for k, v in adapter_weights(self.transformer).items()):
                     raise ValueError("Failed to restore LoRA weights exactly")
+                # Both introspection and subsequent saves must see the loaded dimensions.
+                self.strategy_config = cfg
                 if not train_lora:
                     self.transformer.requires_grad_(False)
         else:
@@ -327,6 +354,7 @@ class LTXVideo(nn.Module):
         """Make room for the VAE decoder after the last prediction."""
         self.transformer = None
         self.stage2_spec = None
+        self.__dict__.pop("strategy_config", None)  # Rebuild the preset on the next load.
         cleanup_accelerator_memory(self.device)
 
     def release_auxiliaries(self) -> None:

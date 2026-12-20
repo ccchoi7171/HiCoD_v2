@@ -5,6 +5,7 @@ from __future__ import annotations
 import random
 import time
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Any
 
 import torch
@@ -23,22 +24,28 @@ from training.stage1.sampling import sample_noise
 from training.stage2.sampling import Stage2Plan
 
 
-def _plan_values(plan: Stage2Plan, valid: int) -> tuple[tuple[int, ...], tuple[int, ...], tuple[float, ...]]:
+def _plan_values(plan: Stage2Plan, valid: int) -> tuple[tuple[int, ...], tuple[float, ...]]:
     ids = tuple(plan.ids)
-    global_ids = tuple(plan.global_ids)
     sigmas = tuple(float(v) for v in plan.sigmas)
     if (
-        not ids
+        len(ids) != 16
         or ids != tuple(sorted(set(ids)))
-        or global_ids != tuple(sorted(set(global_ids)))
-        or not set(ids).issubset(global_ids)
-        or any(not 0 <= i < valid for i in global_ids)
+        or any(not 0 <= i < valid for i in ids)
         or len(sigmas) != len(ids)
-        or any(not 0 <= value <= 1 for value in sigmas)
+        or any(not 0 < value <= 1 for value in sigmas)
         or int(plan.total) != valid
     ):
         raise ValueError("Stage 2 plan does not match the sample's valid original timeline")
-    return ids, global_ids, sigmas
+    stride = ids[1] - ids[0]
+    if (
+        plan.source not in ("short", "long")
+        or stride != plan.stride
+        or any(right - left != stride for left, right in pairwise(ids))
+    ):
+        raise ValueError("Stage 2 plan must use one chronological temporal stride")
+    if (plan.source == "short" and stride != 1) or (plan.source == "long" and stride < 2):
+        raise ValueError("Short plans require stride 1 and Long plans require stride >= 2")
+    return ids, sigmas
 
 
 @dataclass
@@ -87,17 +94,40 @@ def read_draw(
     read_done = time.perf_counter()
     gt, frames, valid = _read_gt(sample)
     gt_done = time.perf_counter()
-    ids, global_ids, sigmas = _plan_values(plan, valid)
+    ids, sigmas = _plan_values(plan, valid)
+    expected_source = "short" if sample.subset == "121f" else "long"
+    if plan.source != expected_source:
+        raise ValueError("Stage 2 plan source does not match the dataset subset")
+    if plan.sample_key != f"{sample.subset}/{sample.id}":
+        raise ValueError("Stage 2 plan key does not match the requested sample")
+    if (plan.source == "short" and valid != 16) or (plan.source == "long" and plan.stride % 2):
+        raise ValueError("Short clips require exactly 16 latents and Long stride must be even")
+    cache_latent_count = gt.shape[1]
+    selected_gt = gt.index_select(1, torch.tensor(ids))
+    if not torch.isfinite(selected_gt).all():
+        raise ValueError(f"Non-finite Active target in {sample.id}")
     mode = cfg.get("memory", "sparse")
     if mode not in ("sparse", "full"):
         raise ValueError("memory must be 'sparse' or 'full'")
-    references = select_memory(global_ids, ids, num_frames=valid, sparse=mode == "sparse")
+    references: dict[int, tuple[int, ...]]
+    if plan.source == "short":
+        references = {owner: () for owner in ids}
+        memory_mode = "none"
+    else:
+        memory_mode = mode
+        references = select_memory(
+            ids,
+            ids,
+            num_frames=valid,
+            sparse=mode == "sparse",
+            rng=random.Random("memory/" + draw_seed) if mode == "sparse" else None,
+        )
     requested_ids = tuple(sorted(set(ids).union(*(set(values) for values in references.values()))))
     crops = read_active_crops(
         sample.video,
         metadata,
         requested_ids,
-        gt.shape[1],
+        cache_latent_count,
         fixed_length=sample.subset == "121f",
     )
     if metadata["frames"] != frames:
@@ -111,20 +141,16 @@ def read_draw(
     info = {
         "subset": sample.subset,
         "id": sample.id,
-        "source": sample.source,
+        "source": plan.source,
+        "dataset_source": sample.source,
         "frames": frames,
         "valid": valid,
         "ids": ids,
-        "global_ids": global_ids,
         "sigmas": sigmas,
-        "depth": int(plan.depth),
-        "step": int(plan.step),
-        "state": str(plan.state),
-        "entry": bool(plan.entry),
-        "birth": tuple(plan.birth),
-        "inserted": tuple(bool(plan.entry and birth == plan.depth) for birth in plan.birth),
-        "window": tuple(plan.window),
-        "memory_mode": mode,
+        "new": tuple(plan.new),
+        "q": float(plan.q),
+        "stride": int(plan.stride),
+        "memory_mode": memory_mode,
         "reference_count": sum(map(len, references.values())),
         "reference_ids": {str(owner): values for owner, values in references.items()},
         "requested_ids": requested_ids,
@@ -142,7 +168,18 @@ def read_draw(
         "decode_s": decoded_done - gt_done,
         "cache_text_s": (gt_done - read_done) + (cache_done - decoded_done),
     }
-    return Decoded(sample, gt, features, crops, metadata, plan, draw_seed, requested_ids, references, info)
+    return Decoded(
+        sample,
+        selected_gt,
+        features,
+        crops,
+        metadata,
+        plan,
+        draw_seed,
+        requested_ids,
+        references,
+        info,
+    )
 
 
 @torch.no_grad()
@@ -172,16 +209,18 @@ def prepare(
         original_ids=decoded.requested_ids,
         total_frames=decoded.info["valid"],
     )
-    memory = build_observation_memory(
-        bank,
-        int(decoded.plan.depth),
-        tuple(decoded.plan.global_ids),
-        ids,
-        model.device,
-        sparse=decoded.info["memory_mode"] == "sparse",
-    )
-    if tuple(memory.reference_map) != ids or set(memory.frame_indices) - set(decoded.requested_ids):
-        raise ValueError("Packed Memory does not match the decoded request")
+    memory = None
+    if decoded.info["memory_mode"] != "none":
+        memory = build_observation_memory(
+            bank,
+            None,
+            ids,
+            ids,
+            model.device,
+            references=decoded.references,
+        )
+        if tuple(memory.reference_map) != ids or set(memory.frame_indices) - set(decoded.requested_ids):
+            raise ValueError("Packed Memory does not match the decoded request")
     if decoded.info["dropped"] and empty_prompt is None:
         raise ValueError("Missing precomputed empty prompt for caption dropout")
     # A fresh process may lazily construct the frozen text connector after RNG restore.
@@ -193,10 +232,7 @@ def prepare(
             drop_caption=decoded.info["dropped"],
             empty_prompt=empty_prompt,
         )
-    selected = decoded.gt.index_select(1, torch.tensor(ids))
-    if not torch.isfinite(selected).all():
-        raise ValueError(f"Non-finite Active target in {decoded.sample.id}")
-    selected = selected.to(model.device)
+    selected = decoded.gt.to(model.device)
     generator = torch.Generator(device=model.device).manual_seed(
         random.Random("epsilon/" + decoded.seed).getrandbits(63)
     )
@@ -211,16 +247,17 @@ def prepare(
         noise,
         memory=memory,
         active_only=True,
+        local_time=True,
     )
     finished = timestamp(model.device, profile)
     decoded.info.update(
         original_ids=bank.original_ids,
-        memory_ids=memory.frame_indices,
+        memory_ids=memory.frame_indices if memory is not None else (),
         id_to_offset=bank.id_to_offset,
-        memory_ranges={str(key): value for key, value in memory.frame_token_ranges.items()},
-        reference_ranges={str(key): value for key, value in memory.reference_map.items()},
-        memory_tokens=memory.token_count,
-        kernel_sizes=memory.kernel_sizes,
+        memory_ranges={} if memory is None else {str(key): value for key, value in memory.frame_token_ranges.items()},
+        reference_ranges={} if memory is None else {str(key): value for key, value in memory.reference_map.items()},
+        memory_tokens=0 if memory is None else memory.token_count,
+        kernel_sizes=() if memory is None else memory.kernel_sizes,
         vae_input_frames=decoded.metadata.get("vae_input_frames"),
         vae_s=encoded - tick,
         packing_s=finished - encoded,

@@ -37,6 +37,7 @@ class JointAttention:
     group_bias: Tensor | None = None  # [1, active tokens, source groups], shared over heads
     key_groups: Tensor | None = None
     query_chunk: int = 128
+    shared_rope: bool = False
 
     @cached_property
     def rows(self) -> tuple[tuple[Span, tuple[Span, ...]], ...]:
@@ -154,10 +155,20 @@ def _sdpa(qr: Tensor, kr: Tensor, qa: Tensor, ka: Tensor, v: Tensor, plan: Joint
     if n == plan.valid_count:
         return F.scaled_dot_product_attention(qr, kr, v, scale=scale)
 
-    active_keys = F.pad(kr, (0, width))
+    active_keys = None if plan.shared_rope else F.pad(kr, (0, width))
     outputs = []
     for (start, end), keys in plan.rows:
-        if start < n:
+        if plan.shared_rope or start >= n:
+            # In v3 every legal edge uses the same rotation. No doubled head width.
+            q = qa[:, :, start:end]
+            k = torch.cat([ka[:, :, a:b] for a, b in keys], dim=2)
+            values = torch.cat([v[:, :, a:b] for a, b in keys], dim=2)
+            if start < n and plan.group_bias is not None:
+                out = _biased_sdpa(q, k, values, start, keys, scale, plan)
+            else:
+                out = F.scaled_dot_product_attention(q, k, values, scale=scale)
+        else:
+            assert active_keys is not None
             if len(keys) == 1:
                 out = F.scaled_dot_product_attention(qr[:, :, start:end], kr, v[:, :, :n], scale=scale)
             else:
@@ -170,10 +181,6 @@ def _sdpa(qr: Tensor, kr: Tensor, qa: Tensor, ka: Tensor, v: Tensor, plan: Joint
                     out = F.scaled_dot_product_attention(q, k, padded, scale=scale)[..., :width]
                 else:
                     out = _biased_sdpa(q, k, padded, start, keys, scale, plan)[..., :width]
-        else:
-            k = torch.cat([ka[:, :, a:b] for a, b in keys], dim=2)
-            values = torch.cat([v[:, :, a:b] for a, b in keys], dim=2)
-            out = F.scaled_dot_product_attention(qa[:, :, start:end], k, values, scale=scale)
         outputs.append(out)
     return torch.cat(outputs, dim=2)
 
@@ -199,7 +206,7 @@ def joint_attention(q: Tensor, k: Tensor, v: Tensor, heads: int, plan: JointAtte
             # Checkpoint replay does not collect a second set of statistics.
             plan = replace(plan, utility=None)
         # A disabled revision must use precisely the original attention kernel.
-        # Never inspect bias values to skip Measurement, whose forward is always zero.
+        # A zero-valued joint bias still carries supervision at initialization.
         if runtime.override is not None or runtime.mode != "revision" or runtime.cfg["beta"] != 0:
             plan = replace(
                 plan, group_bias=bias, key_groups=runtime.layout.key_groups, query_chunk=runtime.cfg["query_chunk"]
@@ -215,8 +222,11 @@ def joint_attention(q: Tensor, k: Tensor, v: Tensor, heads: int, plan: JointAtte
     def split(x: Tensor) -> Tensor:
         return x.unflatten(-1, (heads, -1)).transpose(1, 2)
 
-    qr, kr = (split(apply_rotary_emb(x[:, :n], plan.relative_pe, plan.rope_type)) for x in (q, k))
     qa, ka = (split(apply_rotary_emb(x[:, :total], plan.actual_pe, plan.rope_type)) for x in (q, k))
+    if plan.shared_rope:
+        qr, kr = qa[:, :, :n], ka[:, :, :n]
+    else:
+        qr, kr = (split(apply_rotary_emb(x[:, :n], plan.relative_pe, plan.rope_type)) for x in (q, k))
     attend = _sdpa if plan.backend == "sdpa" else _reference
     result = attend(qr, kr, qa, ka, split(v[:, :total]), plan).transpose(1, 2).flatten(2)
     return F.pad(result, (0, 0, 0, q.shape[1] - total)) if total < q.shape[1] else result

@@ -1,4 +1,4 @@
-"""Stage 2 flow-matching plus within-block correction objectives."""
+"""Legacy v1 checkpoint validation and correction tests. Joint Utility uses training.objective."""
 
 from __future__ import annotations
 

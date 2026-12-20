@@ -8,6 +8,7 @@ import random
 import yaml
 
 from inference.hierarchical import JointConfig
+from models.lora import validate_stage_lora
 from models.ltx import project_path
 from training.masking import sample_mask
 from training.stage2.sampling import SamplerConfig
@@ -25,15 +26,15 @@ def _number(x, low: float, high: float = math.inf) -> bool:
 
 
 def checked_config(raw: dict) -> dict:
-    """Resolve inference settings once. Never let a training K change the global timeline."""
+    """Validate the independent sampler and preserve the inference preset as metadata."""
     from hicod.utility import validate_utility
 
     _keys(
         raw,
         """stage base_config inference_config device precision seed stage1_adapter resume output_dir
-          data caption_dropout memory spatial_mask sampling utility cpu_prefetch
+          data caption_dropout memory spatial_mask sampling utility cpu_prefetch lora
           gradient_checkpointing gradient_accumulation_steps epochs learning_rate utility_learning_rate
-          weight_decay max_grad_norm save_every log_every validations_per_epoch validation_limit validation""",
+          weight_decay max_grad_norm save_every_samples log_every validation""",
         "Stage 2",
     )
     cfg = dict(raw)
@@ -47,17 +48,20 @@ def checked_config(raw: dict) -> dict:
         if not isinstance(cfg[name], str) or not cfg[name]:
             raise ValueError(f"Expected a relative path for {name}")
         project_path(cfg[name])
-    for name in ("epochs", "gradient_accumulation_steps", "save_every", "log_every", "validations_per_epoch"):
+    for name in ("epochs", "gradient_accumulation_steps", "save_every_samples", "log_every"):
         if type(cfg[name]) is not int or cfg[name] < 1:
             raise ValueError(f"Expected a positive integer for {name}")
+    if cfg["epochs"] > 5:
+        raise ValueError("Stage 2 is limited to five epochs")
+    validate_stage_lora(cfg["lora"])
     for name in ("cpu_prefetch", "gradient_checkpointing"):
         if type(cfg[name]) is not bool:
             raise ValueError(f"Expected true/false for {name}")
     for name in ("learning_rate", "utility_learning_rate", "max_grad_norm", "weight_decay"):
         if not _number(cfg[name], 0) or (name != "weight_decay" and cfg[name] == 0):
             raise ValueError(f"Invalid {name}")
-    if cfg["memory"] not in ("sparse", "full") or not _number(cfg["caption_dropout"], 0, 1):
-        raise ValueError("Use sparse/full memory and caption_dropout in [0,1]")
+    if cfg["memory"] != "sparse" or not _number(cfg["caption_dropout"], 0, 1):
+        raise ValueError("Use sparse memory and caption_dropout in [0,1]")
     data = cfg["data"]
     _keys(
         data,
@@ -97,41 +101,20 @@ def checked_config(raw: dict) -> dict:
             raise ValueError("Generated areas must lie in [0.25,0.75]")
     sample_mask(random.Random(0), mask)
     timeline = yaml.safe_load(project_path(cfg["inference_config"]).read_text())["hierarchical"]
-    schedule = JointConfig(**timeline)
-    _keys(
-        cfg["sampling"],
-        "late_steps draws_per_epoch source_weights state_weights k_weights entry_probability",
-        "sampling",
-    )
+    JointConfig(**timeline)
     cfg["hierarchical"] = timeline
-    cfg["sampling"] = dict(
-        cfg["sampling"],
-        max_active=schedule.max_active_frames,
-        window_size=schedule.window_size,
-        window_overlap=schedule.window_overlap,
-        insertion_interval=schedule.insertion_interval,
-        denoising_steps=schedule.denoising_steps,
-    )
-    sampler = SamplerConfig.from_dict(cfg["sampling"])
+    _keys(cfg["sampling"], "active_count short_per_long insertion_probability", "sampling")
+    SamplerConfig.from_dict(cfg["sampling"])
     val = cfg["validation"]
-    _keys(val, "k long_states contrast delta probes", "validation")
-    allowed = {"first", "entry", "progress", "zero_entry", "late"}
-    states = val["long_states"]
+    _keys(val, "contrast delta probes", "validation")
     if (
-        type(cfg["validation_limit"]) is not int
-        or cfg["validation_limit"] < 0
-        or not isinstance(states, list)
-        or not states
-        or len(set(states)) != len(states)
-        or set(states) - allowed
-        or val["contrast"]
+        val["contrast"]
         not in ("zero", "shuffle", "summary", "full", "gradient", "perturb", "new_observed", "new_generated")
         or not _number(val["delta"], 0)
         or val["delta"] == 0
         or type(val["probes"]) is not int
         or val["probes"] < 1
-        or (val["k"] != "full" and (type(val["k"]) is not int or not 1 <= val["k"] <= sampler.window_size))
     ):
-        raise ValueError("Invalid validation limit, K, long states or contrast")
+        raise ValueError("Invalid validation contrast, delta or probe count")
     validate_utility(cfg["utility"])
     return cfg

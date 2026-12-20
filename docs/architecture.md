@@ -16,10 +16,10 @@ the original LTX handler.
 | --- | --- |
 | [memory.py](../hicod/memory.py) | An independent crop bank, nearest-frame references, spatial pooling and memory-local token ranges |
 | [dit.py](../hicod/dit.py) | `prepare_joint_input` packs active frames before memory and assigns one sigma per active frame. `predict_joint` returns active velocities. |
-| [attention.py](../hicod/attention.py) | Reference spans, dual temporal RoPE and one softmax over all permitted keys |
+| [attention.py](../hicod/attention.py) | Reference spans, shared local RoPE for v3 and one softmax over all permitted keys |
 | [denoising.py](../hicod/denoising.py) | `training_pair` mixes noise and forms targets. `step_active` advances only the generated cells. |
 | [schedule.py](../hicod/schedule.py) | Global Active IDs, birth depths, sigma trajectories and window boundaries |
-| [utility.py](../hicod/utility.py) | Stage 2 source groups, utility predictor and mode-specific logit bias |
+| [utility.py](../hicod/utility.py) | Stage 2 source groups, utility predictor and joint logit bias |
 | [correction.py](../hicod/correction.py) | Legacy v1 checkpoint compatibility |
 
 ## Observation memory and joint attention
@@ -27,23 +27,27 @@ the original LTX handler.
 For each inactive frame between two active frames, the nearest active owns the
 reference. An exact midpoint belongs to both. Each selected memory frame is
 packed once per window, even when both owners are present. Global active IDs
-determine ownership across windows. Stage 2 training can include real flanks
-outside the sampled active interval.
+determine ownership across windows. The v3 sampler selects sparse
+observations only between adjacent Active IDs. Inference uses full Memory.
 
 The spatial kernel is the next power of two strictly above the distance in
 latent frames. Partial pooling cells stop at the observed box. The memory bank
 retains its original resolution. Memory ranges start at zero within the memory
 sequence. Attention shifts them by the active token count exactly once.
 
-Active pairs use chronological ranks on the LTX time grid. Only L0 gets
-the one-frame cell. Memory edges use original seconds and canvas pixels.
+In v3 and unadapted hierarchical inference, each window starts at local
+rank zero with the one-frame LTX cell and keyframe flag. Fractional Memory
+ranks interpolate the two neighboring Active time bounds. Across an inference
+window edge, translate the endpoint cell by the extra fractional time.
+Original latent distances determine compression. Legacy v1/v2 checkpoints
+retain their original dual-clock rotations and true-L0 convention.
 Each memory frame directly attends to its linked actives and its own tokens.
 The default `sdpa` backend normalizes all permitted keys together.
 Use `backend="reference"` only for small dense comparisons with memory.
 Windows without memory use the native LTX self-attention path. Stage 1 packs
-K independently observed crops and K target slices in the same chronological
-order. Original IDs determine L0 and GT alignment. Active attention receives
-rank-based positions and per-token timesteps. The optional validation-only
+16 observed crops and 16 target slices in chronological order. The source
+IDs align RGB and GT. Stage 1 uses local ranks 0–15, including the first
+cell and keyframe flag at local zero, and one timestep per generated frame. The optional validation-only
 isolation probe partitions self-attention by frame after RoPE in every block.
 See [Stage 1](training.md#stage-1) for its input and evaluation contracts.
 
@@ -58,17 +62,19 @@ At selected video blocks the predictor reads normalized Q and grouped K/V
 before rotation, plus summaries of permitted observation frames. Source type,
 signed time difference, compression and noise levels enter the same small
 MLP. Each generated Active query can adjust the relative logits of all
-Active sources and its permitted Memory sources. Relative and actual RoPE,
-attention scale and ownership stay unchanged. The normal K/V path includes
-the observations and both directions of Active interaction.
+Active sources and its permitted Memory sources. Every legal edge receives the
+same local RoPE convention. The SDPA path gathers only permitted keys and
+uses the original head width. Only legacy adapters need doubled Q/K features
+to combine separate time coordinates in one softmax.
 
+During joint training the predictor sees detached features. Attention receives
+the actual bounded bias, and the loss sends the predictor the derivative of a
+local gradient target. LoRA receives the original flow gradient at that bias.
 The video block returns predictor outputs and the scalar penalty through
-non-reentrant checkpointing. Measurement evaluates the unshifted logits
-with a differentiable zero bias. Revision applies the predicted bias.
-Depth zero keeps per-frame spatial observations and uses native attention.
-Hierarchical inference restores the v2 predictor alongside LoRA and runs
-Revision on full Memory. See the [Stage 2 guide](stage2.md) for the
-derivation, checkpoints and controlled validation.
+non-reentrant checkpointing. Memory-free windows use native LTX attention.
+Hierarchical inference restores the predictor alongside LoRA and applies
+the bounded bias to full Memory. See the [Stage 2 guide](stage2.md) for
+the derivation and controlled validation.
 
 ## Inference
 
@@ -207,9 +213,13 @@ net = model.load_transformer(loras=(adapter,))
 Both calls return the native Transformer or its PEFT wrapper, callable with
 `video=modality, audio=None, perturbations=None`. Use that inner module for
 trainer checkpoints so the keys keep the official `diffusion_model.` prefix.
-HiCoD reuses the pinned [FlexibleStrategy][strategy] method `_setup_lora`
-for injection. Check this private method when upgrading LTX. The preset uses
-rank and alpha 32, zero dropout and eight video attention projections.
+The baseline uses the pinned [FlexibleStrategy][strategy] scalar LoRA setup
+at rank and alpha 32. Stage 1 and Stage 2 use the same video-only backbone
+with [per-module PEFT patterns](../models/lora.py). Video self-attention,
+text cross-attention and the shared video AdaLN projection use 128/128.
+FFN input and output use 64/64. The checkpoint stores both patterns and
+the full list of projection suffixes in `hicod_lora`. On restoration HiCoD
+checks the matched layers, dimensions and weights before the first pass.
 Fusion uses the supplied strength directly. Account for alpha/rank when
 applying a checkpoint trained with a different ratio.
 
@@ -281,7 +291,7 @@ To launch elsewhere, first make the checkout importable, for example by running
 `export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"` from the root before
 changing directories. Moving the whole project preserves the configured paths.
 
-Keep tests and temporary experiments outside HiCoD. Git excludes local model
+Keep test artifacts in isolated subdirectories of `outputs/`. Git excludes local model
 weights, original media in `dataset/`, the training cache, inference inputs,
 checkpoints, logs and generated media. Use the pinned LTX packages without
 modifying their source.
