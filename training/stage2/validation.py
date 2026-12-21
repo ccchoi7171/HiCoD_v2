@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import random
 from collections import Counter
 from statistics import fmean
@@ -13,7 +12,6 @@ import torch
 from safetensors import safe_open
 
 from hicod.dit import predict_joint
-from hicod.utility import UtilityAux
 from models.ltx import project_path
 from training.objective import joint_loss
 from training.observation import STRIDE
@@ -35,7 +33,7 @@ def descriptor(sample: Sample) -> tuple[str, int, str]:
 
 
 def cases_for(sample: Sample, cfg: dict, *, validation: bool = False) -> list[Stage2Plan]:
-    """Return exactly one deterministic draw, independent of the inference schedule."""
+    """Replay one fixed validation or dry-run draw with the shared V2 clock."""
     key, total, source = descriptor(sample)
     epoch = -1 if validation else 0
     return [
@@ -60,11 +58,13 @@ def validation_spec(cfg: dict, held_out: list[Sample], *, partial: bool = False)
             "spatial_mask",
             "hierarchical",
             "memory",
+            "compression",
             "sampling",
-            "utility",
+            "fusion",
+            "training",
         )
     }
-    policy["version"] = 3
+    policy["version"] = 4
     policy["score"] = "short_mean" if cfg.get("overfit_manifest") else SCORE_WEIGHTS
 
     def digest(value) -> str:
@@ -104,61 +104,74 @@ def _metrics(example: Example, velocity: torch.Tensor) -> dict:
         values = [loss for loss, is_new in zip(per_frame, plan.new, strict=True) if is_new == wanted]
         stats[name + "_frames"] = len(values)
         stats[name + "_fm"] = fmean(values) if values else None
+    moving = tuple(getattr(plan, "moving", ()) or (True,) * count)
+    for name, wanted in (("moving", True), ("paused", False)):
+        values = [loss for loss, is_moving in zip(per_frame, moving, strict=True) if is_moving == wanted]
+        stats[name + "_frames"] = len(values)
+        stats[name + "_fm"] = fmean(values) if values else None
     return stats
 
 
-def _prediction(model, example: Example, cfg: dict, *, profile: bool, utility_mode: str):
-    """Run one DiT prediction. Normal validation does not calculate a Utility target."""
+def _active_mask(example: Example, cfg: dict) -> torch.Tensor | None:
+    nonzero = torch.tensor([sigma > 0 for sigma in example.plan.sigmas], dtype=torch.bool, device=example.target.device)
+    if cfg["training"]["waiting_loss"] == "include":
+        return None if bool(nonzero.all()) else nonzero
+    moving = tuple(getattr(example.plan, "moving", ()) or (True,) * len(example.plan.ids))
+    return nonzero & torch.tensor(moving, dtype=torch.bool, device=example.target.device)
+
+
+def _prediction(model, example: Example, cfg: dict, *, profile: bool, disable_memory: bool = False):
+    """Run the single V2 FM objective, optionally disabling Memory for validation."""
     window, info = example.window, example.info
-    enabled = bool(cfg["utility"]["enabled"] and window.memory and window.memory.token_count)
-    if enabled and utility_mode not in ("joint", "revision"):
-        raise ValueError("Memory draws require joint training or revision validation")
+    has_memory = bool(window.memory and window.memory.token_count)
+    fusion_stats: dict = {}
     start = timestamp(model.device, profile)
-    result = predict_joint(
+    velocity = predict_joint(
         model,
         window,
         example.context,
         example.context_mask,
         prompt_sigma=cfg["hierarchical"]["prompt_sigma"],
-        utility_mode=utility_mode,
-        disable_utility=not enabled,
-        return_aux=enabled,
+        disable_memory=disable_memory,
+        fusion_stats=fusion_stats if profile and has_memory and not disable_memory else None,
         profile=profile,
     )
-    velocity, aux = result if isinstance(result, tuple) else (result, None)
-    if enabled and not isinstance(aux, UtilityAux):
-        raise RuntimeError("Missing Stage 2 Utility outputs")
     predicted = timestamp(model.device, profile)
-    fm = joint_loss(window, velocity, example.target)
-    penalty = aux.weighted_u2 if utility_mode == "joint" and aux is not None else fm.new_zeros(())
-    if aux is None or not aux.valid.any():
-        surrogate_u2 = fm.new_zeros(())
-    elif utility_mode == "joint":
-        surrogate_u2 = aux.weighted_u2
-    else:
-        surrogate_u2 = float(cfg["utility"]["loss_weight"]) * aux.u[aux.valid].float().square().mean()
-    total = fm + penalty
-    count = int(aux.valid.sum()) if aux is not None else 0
-    info["utility_mode"] = utility_mode if count else "off"
+    fm = joint_loss(window, velocity, example.target, active_mask=_active_mask(example, cfg))
     info["losses"] = {
         "loss_fm": fm.detach().item(),
-        "surrogate_weighted_u2": surrogate_u2.detach().item(),
-        "loss_train": total.detach().item(),
-        "valid_groups": count,
-        "utility_target_mse": None,
+        "loss_train": fm.detach().item(),
     }
-    if profile and count:
-        from training.stage2.diagnostics import describe
-
-        info["utility"] = describe(aux)
     if profile:
+        serial_stats: dict[int, dict[str, float]] = {int(block): {} for block in fusion_stats}
+        tensor_entries = [
+            (int(block), name, value.detach().float().reshape(()))
+            for block, values in fusion_stats.items()
+            for name, value in values.items()
+            if isinstance(value, torch.Tensor)
+        ]
+        tensor_values = torch.stack([value for _, _, value in tensor_entries]).cpu().tolist() if tensor_entries else []
+        for (block, name, _), value in zip(tensor_entries, tensor_values, strict=True):
+            serial_stats[block][name] = value
+        for block, values in fusion_stats.items():
+            for name, value in values.items():
+                if not isinstance(value, torch.Tensor):
+                    serial_stats[int(block)][name] = float(value)
+        info["fusion"] = {
+            "enabled": has_memory and not disable_memory,
+            "blocks": serial_stats,
+        }
+        if serial_stats:
+            info["fusion_signals"] = {
+                key: _mean([stats[key] for stats in serial_stats.values() if key in stats])
+                for key in ("gate_mean", "active_rms", "memory_rms", "memory_active_ratio")
+            }
         info.update(forward_s=predicted - start, **_metrics(example, velocity))
-    return total, velocity, aux
+    return fm, velocity
 
 
-def predict_loss(model, example: Example, cfg: dict, *, profile: bool, utility_mode: str = "joint"):
-    total, velocity, _ = _prediction(model, example, cfg, profile=profile, utility_mode=utility_mode)
-    return total, velocity
+def predict_loss(model, example: Example, cfg: dict, *, profile: bool):
+    return _prediction(model, example, cfg, profile=profile)
 
 
 def peak(device: torch.device) -> dict:
@@ -170,89 +183,15 @@ def peak(device: torch.device) -> dict:
     }
 
 
-class _Distribution:
-    """Constant-memory aggregate for valid Utility predictions."""
-
-    def __init__(self) -> None:
-        self.count = 0
-        self.total = 0.0
-        self.square = 0.0
-        self.zeros = 0
-        self.positive = 0
-        self.minimum = math.inf
-        self.maximum = -math.inf
-
-    def add(self, value: torch.Tensor) -> None:
-        value = value.detach().float().reshape(-1)
-        if not value.numel():
-            return
-        if not torch.isfinite(value).all():
-            raise FloatingPointError("Non-finite validation Utility statistic")
-        self.count += value.numel()
-        self.total += value.sum().item()
-        self.square += value.square().sum().item()
-        self.zeros += int((value == 0).sum())
-        self.positive += int((value > 0).sum())
-        self.minimum = min(self.minimum, value.min().item())
-        self.maximum = max(self.maximum, value.max().item())
-
-    def result(self) -> dict:
-        if not self.count:
-            return {
-                "count": 0,
-                "mean": None,
-                "rms": None,
-                "min": None,
-                "max": None,
-                "zero_fraction": None,
-                "positive_fraction": None,
-            }
-        return {
-            "count": self.count,
-            "mean": self.total / self.count,
-            "rms": math.sqrt(self.square / self.count),
-            "min": self.minimum,
-            "max": self.maximum,
-            "zero_fraction": self.zeros / self.count,
-            "positive_fraction": self.positive / self.count,
-        }
-
-
-def _add_utility(accumulators: dict[str, dict[str, _Distribution]], aux: UtilityAux | None) -> None:
-    if aux is None:
-        return
-    selections = [
-        (
-            "all",
-            torch.ones(len(aux.layout.kinds), dtype=torch.bool, device=aux.valid.device),
-        )
-    ]
-    selections.extend(
-        (
-            kind,
-            torch.tensor([value == kind for value in aux.layout.kinds], device=aux.valid.device),
-        )
-        for kind in ("observed", "generated", "memory")
-    )
-    for name, selection in selections:
-        valid = aux.valid & selection
-        accumulators[name]["u"].add(aux.u[valid])
-        accumulators[name]["bias"].add(aux.bias[valid])
-
-
 def _mean(values: list[float]) -> float | None:
     return fmean(values) if values else None
 
 
 @torch.no_grad()
 def evaluate(model, held_out, cfg, *, diagnose=False) -> dict:
-    """Evaluate every held-out original once with fixed revision-biased inputs."""
+    """Evaluate fixed FM draws and measure identical-input Memory ON/OFF deltas."""
     mode, python_rng = model.training, random.getstate()
     rows: list[dict] = []
-    utility = {
-        kind: {quantity: _Distribution() for quantity in ("u", "bias")}
-        for kind in ("all", "observed", "generated", "memory")
-    }
     try:
         model.eval()
         devices = [model.device] if model.device.type == "cuda" else []
@@ -267,22 +206,31 @@ def evaluate(model, held_out, cfg, *, diagnose=False) -> dict:
                     torch.cuda.reset_peak_memory_stats(model.device)
                 draw = read_draw(sample, cfg, plan, plan.seed, validation=True)
                 ex = prepare(model, draw, cfg, None, profile=True)
-                total, velocity, aux = _prediction(model, ex, cfg, profile=True, utility_mode="revision")
+                total, velocity = _prediction(model, ex, cfg, profile=True)
                 if not torch.isfinite(total):
                     raise FloatingPointError("Non-finite Stage 2 validation loss")
-                _add_utility(utility, aux)
                 ex.info.update(peak(model.device))
-                if diagnose:
+                has_memory = bool(ex.window.memory and ex.window.memory.token_count)
+                if has_memory and (diagnose or cfg["validation"]["memory_ablation"]):
                     if devices:
                         torch.cuda.reset_peak_memory_stats(model.device)
-                    from training.stage2.diagnostics import contrast
-
-                    ex.info["diagnostic"] = {
-                        **contrast(model, ex, velocity, aux, sample, cfg),
+                    on_losses = dict(ex.info["losses"])
+                    fm_off, velocity_off = _prediction(model, ex, cfg, profile=False, disable_memory=True)
+                    ex.info["losses"] = on_losses
+                    delta = velocity.detach().float() - velocity_off.detach().float()
+                    ex.info["memory_ablation"] = {
+                        "fm_on": total.item(),
+                        "fm_off": fm_off.item(),
+                        "fm_delta": total.item() - fm_off.item(),
+                        "velocity_delta_rms": delta.square().mean().sqrt().item(),
+                        "velocity_delta_relative": (
+                            delta.square().mean().sqrt()
+                            / velocity_off.detach().float().square().mean().sqrt().clamp_min(1e-12)
+                        ).item(),
                         **peak(model.device),
                     }
                 rows.append(ex.info)
-                del draw, ex, velocity, aux
+                del draw, ex, velocity
     finally:
         model.train(mode)
         random.setstate(python_rng)
@@ -305,10 +253,10 @@ def evaluate(model, held_out, cfg, *, diagnose=False) -> dict:
         score = SCORE_WEIGHTS["short"] * short_fm + SCORE_WEIGHTS["long"] * long_fm
     by_active = {
         name: {
-            "frames": sum(row[name + "_frames"] for row in rows),
-            "fm": _mean([row[name + "_fm"] for row in rows if row[name + "_fm"] is not None]),
+            "frames": sum(row.get(name + "_frames", 0) for row in rows),
+            "fm": _mean([row[name + "_fm"] for row in rows if row.get(name + "_fm") is not None]),
         }
-        for name in ("existing", "new")
+        for name in ("existing", "new", "moving", "paused")
     }
     noise: dict[str, list[float]] = {
         "[0,.25)": [],
@@ -322,22 +270,31 @@ def evaluate(model, held_out, cfg, *, diagnose=False) -> dict:
                 "[0,.25)" if sigma < 0.25 else "[.25,.5)" if sigma < 0.5 else "[.5,.75)" if sigma < 0.75 else "[.75,1]"
             )
             noise[key].append(loss)
+    ablations = [row["memory_ablation"] for row in rows if "memory_ablation" in row]
+    fusion_blocks = [stats for row in rows for stats in row.get("fusion", {}).get("blocks", {}).values()]
+    fusion_summary = {
+        key: _mean([float(stats[key]) for stats in fusion_blocks if key in stats])
+        for key in ("gate_mean", "active_rms", "memory_rms", "memory_active_ratio")
+    }
+    for key, reduce in (("gate_min", min), ("gate_max", max)):
+        fusion_summary[key] = reduce((float(stats[key]) for stats in fusion_blocks if key in stats), default=None)
     return {
         "loss": fmean(row["losses"]["loss_train"] for row in rows),
         "fm": fmean(row["losses"]["loss_fm"] for row in rows),
         "score": score,
         "score_weights": {"short": 1.0, "long": 0.0} if overfit else dict(SCORE_WEIGHTS),
-        "surrogate_weighted_u2": fmean(row["losses"]["surrogate_weighted_u2"] for row in rows),
-        "utility_target_mse": None,
-        "utility_target_mse_measured": False,
         "by_source": by_source,
         "by_active": by_active,
         "by_noise": {key: {"frames": len(values), "fm": _mean(values)} for key, values in noise.items()},
-        "valid_utility_groups": utility["all"]["u"].count,
-        "utility": {
-            kind: {quantity: distribution.result() for quantity, distribution in values.items()}
-            for kind, values in utility.items()
+        "memory_ablation": {
+            "samples": len(ablations),
+            "fm_on": _mean([row["fm_on"] for row in ablations]),
+            "fm_off": _mean([row["fm_off"] for row in ablations]),
+            "fm_delta": _mean([row["fm_delta"] for row in ablations]),
+            "velocity_delta_rms": _mean([row["velocity_delta_rms"] for row in ablations]),
+            "velocity_delta_relative": _mean([row["velocity_delta_relative"] for row in ablations]),
         },
+        "fusion": {"blocks": len(fusion_blocks), **fusion_summary},
         "stride_counts": dict(Counter(row["stride"] for row in rows)),
         "samples": rows,
     }

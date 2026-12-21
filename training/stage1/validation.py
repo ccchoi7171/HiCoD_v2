@@ -20,7 +20,6 @@ from training.objective import joint_loss
 from training.observation import STRIDE
 from training.stage1.active import Example, prepare, read_draw
 from training.stage1.index import Sample
-from training.stage1.sampling import MODES
 
 
 def validation_spec(cfg: dict, samples: list[Sample]) -> dict:
@@ -31,13 +30,13 @@ def validation_spec(cfg: dict, samples: list[Sample]) -> dict:
         "lora",
         "active_count",
         "long_min_stride",
-        "noise_probabilities",
+        "schedule",
         "spatial_mask",
         "prompt_sigma",
     )
     policy = {key: cfg[key] for key in keys}
     policy["device"] = torch.device(cfg["device"]).type
-    policy["version"] = 2
+    policy["version"] = 3
     digest = hashlib.sha256(json.dumps(policy, sort_keys=True).encode())
     digest.update(project_path(cfg["base_config"]).read_bytes())
     members = {}
@@ -91,12 +90,13 @@ def _rollout(model: LTXVideo, example: Example, prompt: float, steps: int) -> di
     }
 
 
-def _frame_losses(window, prediction, target) -> list[float]:
+def _frame_losses(window, prediction, target, active_mask: torch.Tensor) -> list[float | None]:
     """Mean velocity error per Active over its own generated tokens and all channels."""
     k = len(window.active_ranges)
     generated = window.generation_mask[:, : window.active_count].reshape(k, -1)
     mse = (prediction.float() - target.float()).square().mean(-1).reshape(k, -1)
-    return ((mse * generated).sum(1) / generated.sum(1)).tolist()
+    values = ((mse * generated).sum(1) / generated.sum(1)).tolist()
+    return [value if selected else None for value, selected in zip(values, active_mask.tolist(), strict=True)]
 
 
 def _sigma_bin(sigma: float) -> str:
@@ -114,7 +114,7 @@ def evaluate(
     diagnose: bool = False,
     inference_steps: int = 0,
 ) -> dict:
-    """Score both modes on every held-out original with one fixed mask, grid and epsilon."""
+    """Score every configured V2 schedule mode on a fixed mask, grid and epsilon."""
     if not samples or any(s.split != "validation" for s in samples):
         raise ValueError("Validation requires a nonempty held-out split")
     was_training, python_rng = model.training, random.getstate()
@@ -125,6 +125,7 @@ def evaluate(
     probes = []
     devices = [model.device] if model.device.type == "cuda" else []
     prompt = cfg["prompt_sigma"]
+    probabilities = cfg["schedule"]["mode_probabilities"]
     try:
         with torch.random.fork_rng(devices=devices):
             random.seed(cfg["seed"])
@@ -137,18 +138,19 @@ def evaluate(
                 del draw
                 weighted = 0.0
                 by_mode = {}
-                for mode in MODES:
+                for mode, probability in probabilities.items():
                     window, target = example.pair(model, cfg, mode)
+                    active_mask = torch.tensor(example.info["loss_frames"], dtype=torch.bool, device=model.device)
                     args = (model, window, *example.text)
                     pred = predict_joint(*args, prompt_sigma=prompt)
-                    loss = joint_loss(window, pred, target).item()
+                    loss = joint_loss(window, pred, target, active_mask).item()
                     values = {"loss": loss}
                     by_mode[mode] = loss
-                    weighted += loss * cfg["noise_probabilities"][mode]
+                    weighted += loss * probability
                     if diagnose:
                         isolated = predict_joint(*args, prompt_sigma=prompt, isolate_actives=True)
-                        blocked = joint_loss(window, isolated, target).item()
-                        change = joint_loss(window, isolated, pred).item()
+                        blocked = joint_loss(window, isolated, target, active_mask).item()
+                        change = joint_loss(window, isolated, pred, active_mask).item()
                         values.update(
                             isolated_loss=blocked,
                             prediction_change_mse=change,
@@ -157,22 +159,28 @@ def evaluate(
                     if not all(map(math.isfinite, values.values())):
                         raise FloatingPointError(f"Non-finite validation metrics for {sample.id}/{mode}")
                     bins["mode"][mode].append(values)
-                    frames = _frame_losses(window, pred, target)
+                    for key in ("phase", "insertion_interval", "waiting_step"):
+                        bins[key][str(example.info[key])].append(values)
+                    frames = _frame_losses(window, pred, target, active_mask)
                     for sigma, fm in zip(example.info["sigmas"], frames, strict=True):
-                        bins["sigma"][_sigma_bin(sigma)].append({"loss": fm})
-                # Keep the same 80/20 policy for the checkpoint metric and its per-subset summaries.
+                        if fm is not None:
+                            bins["sigma"][_sigma_bin(sigma)].append({"loss": fm})
+                    for moving, fm in zip(example.info["moving"], frames, strict=True):
+                        if fm is not None:
+                            bins["motion"]["moving" if moving else "waiting"].append({"loss": fm})
+                # The primary checkpoint metric follows the configured training mixture.
                 primary.append(weighted)
-                if cfg.get("overfit_manifest"):
-                    per_original.append(
-                        {
-                            "id": sample.id,
-                            "loss": weighted,
-                            "mode_losses": by_mode,
-                            "mask_type": example.info["mask_type"],
-                            "bbox": example.info["bbox"],
-                            "seed": example.seed,
-                        }
-                    )
+                per_original.append(
+                    {
+                        "id": sample.id,
+                        "subset": sample.subset,
+                        "loss": weighted,
+                        "mode_losses": by_mode,
+                        "mask_type": example.info["mask_type"],
+                        "bbox": example.info["bbox"],
+                        "seed": example.seed,
+                    }
+                )
                 for key in ("subset", "source", "stride", "mask_type"):
                     bins[key][str(example.info[key])].append({"loss": weighted})
                 if inference_steps:
@@ -198,7 +206,7 @@ def evaluate(
     return {
         "loss": fmean(primary),
         "originals": len(primary),
-        **({"samples": per_original} if per_original else {}),
+        "samples": per_original,
         "groups": {axis: {name: summarize(rows) for name, rows in groups.items()} for axis, groups in bins.items()},
         "inference_steps": inference_steps,
         "inference": probes,

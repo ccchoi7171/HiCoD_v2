@@ -13,6 +13,7 @@ from statistics import fmean
 import torch
 from torch import Tensor
 
+from hicod.schedule import TRAINING_MODES, sample_training_state
 from training.masking import sample_mask
 
 MODES = ("mixed", "pure")
@@ -148,10 +149,14 @@ def simulate(cfg: dict, count: int) -> dict:
     if type(repeats) is not int or repeats < 1:
         raise ValueError("long_repeats must be a positive integer")
     rng = random.Random(cfg["seed"])
+    scheduled = "schedule" in cfg
+    mode_names = TRAINING_MODES if scheduled else MODES
     modes: Counter[str] = Counter()
+    phases: Counter[str] = Counter()
+    moving_frames = 0
     pure_counts: Counter[int] = Counter()
     pure_positions = [0] * k
-    gaps: dict[str, list[float]] = {mode: [] for mode in MODES}
+    gaps: dict[str, list[float]] = {mode: [] for mode in mode_names}
     temporal: dict[str, dict] = {}
     strides: set[int] = set()
     geometries: set[tuple[int, int, int, int]] = set()
@@ -200,8 +205,17 @@ def simulate(cfg: dict, count: int) -> dict:
         _record_mask(masks, mask)
         targets.append(mask["target_generation_ratio"])
         actuals.append(mask["actual_generation_ratio"])
-        mode, sigmas = sample_sigmas(rng, k, cfg["noise_probabilities"])
-        levels = sigmas.tolist()
+        if scheduled:
+            settings = {key: value for key, value in cfg["schedule"].items() if key != "waiting_loss"}
+            state = sample_training_state(rng, k, settings, ids=ids)
+            mode = state.mode
+            levels = list(state.sigmas)
+            phases[state.phase] += 1
+            moving_frames += sum(state.moving)
+            sigmas = torch.tensor(levels)
+        else:
+            mode, sigmas = sample_sigmas(rng, k, cfg["noise_probabilities"])
+            levels = sigmas.tolist()
         modes[mode] += 1
         gaps[mode].append(max(levels) - min(levels))
         if mode == "pure":
@@ -209,7 +223,7 @@ def simulate(cfg: dict, count: int) -> dict:
             pure_counts[len(positions)] += 1
             for position in positions:
                 pure_positions[position] += 1
-    return {
+    report = {
         "seed": cfg["seed"],
         "samples": count,
         "active_count": k,
@@ -217,8 +231,9 @@ def simulate(cfg: dict, count: int) -> dict:
         "long_min_stride": minimum,
         "long_repeat_duplicate_masks": duplicate_masks,
         "temporal": temporal,
-        "noise_probabilities": cfg["noise_probabilities"],
         "modes": modes,
+        "phases": phases,
+        "moving_fraction": moving_frames / (k * count) if scheduled else 1.0,
         "pure_counts": pure_counts,
         "pure_positions": pure_positions,
         "mean_sigma_gap": {m: fmean(g) for m, g in gaps.items() if g},
@@ -231,3 +246,9 @@ def simulate(cfg: dict, count: int) -> dict:
             "actual_percent_bins": Counter(int(a * 100) for a in actuals),
         },
     }
+    if scheduled:
+        report["schedule"] = cfg["schedule"]
+        report["mode_probabilities"] = cfg["schedule"]["mode_probabilities"]
+    else:
+        report["noise_probabilities"] = cfg["noise_probabilities"]
+    return report

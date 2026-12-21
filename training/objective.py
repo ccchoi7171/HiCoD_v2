@@ -1,5 +1,6 @@
 """Shared text conditioning and generated-token loss for both HiCoD training stages."""
 
+import torch
 from ltx_trainer.training_strategies.flexible.conditioning import compute_modality_loss
 from torch import Tensor
 
@@ -20,11 +21,26 @@ def training_context(
     return model.connect_text({k: v.unsqueeze(0) for k, v in conditions.items()})
 
 
-def joint_loss(window: JointInput, velocity: Tensor, target: Tensor) -> Tensor:
-    """Average per-sample FP32 squared-error sums normalized by generated tokens × channels."""
+def joint_loss(
+    window: JointInput,
+    velocity: Tensor,
+    target: Tensor,
+    active_mask: Tensor | None = None,
+) -> Tensor:
+    """Average generated-token FM error, optionally over selected Active frames.
+
+    A paused frame remains an Attention input.  Excluding it here only prevents
+    a teacher-forced FM target from updating a state that inference holds fixed.
+    """
     if velocity.shape != target.shape or target.shape != window.tokens[:, : window.active_count].shape:
         raise ValueError("Expected active-only predictions and targets")
     mask = window.generation_mask[:, : window.active_count]
+    if active_mask is not None:
+        count = len(window.active_ranges)
+        if active_mask.dtype != torch.bool or active_mask.shape != (count,):
+            raise ValueError("active_mask must be boolean with one value per Active frame")
+        cells = window.active_count // count
+        mask = mask & active_mask.to(mask.device).repeat_interleave(cells)[None]
     # Flexible clamps its denominator. An empty target is invalid for HiCoD.
     if not mask.any(dim=1).all():
         raise ValueError("Each sample must contain at least one generated active token")

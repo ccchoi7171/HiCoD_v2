@@ -15,11 +15,12 @@ the original LTX handler.
 | Read in order | What to look for |
 | --- | --- |
 | [memory.py](../hicod/memory.py) | An independent crop bank, nearest-frame references, spatial pooling and memory-local token ranges |
-| [dit.py](../hicod/dit.py) | `prepare_joint_input` packs active frames before memory and assigns one sigma per active frame. `predict_joint` returns active velocities. |
-| [attention.py](../hicod/attention.py) | Reference spans, shared local RoPE for v3 and one softmax over all permitted keys |
+| [dit.py](../hicod/dit.py) | `prepare_joint_input` assigns one sigma per Active frame and prepares a separate V2 Memory bank. `predict_joint` returns active velocities. |
+| [attention.py](../hicod/attention.py) | Active joint attention and one separate Memory normalization per Active |
 | [denoising.py](../hicod/denoising.py) | `training_pair` mixes noise and forms targets. `step_active` advances only the generated cells. |
 | [schedule.py](../hicod/schedule.py) | Global Active IDs, birth depths, sigma trajectories and window boundaries |
-| [utility.py](../hicod/utility.py) | Stage 2 source groups, utility predictor and joint logit bias |
+| [fusion.py](../hicod/fusion.py) | V2 Memory K/V adapters and cooperation-aware gates |
+| [utility.py](../hicod/utility.py) | Legacy V1 Utility inference and diagnostics |
 | [correction.py](../hicod/correction.py) | Legacy v1 checkpoint compatibility |
 
 ## Observation memory and joint attention
@@ -27,23 +28,20 @@ the original LTX handler.
 For each inactive frame between two active frames, the nearest active owns the
 reference. An exact midpoint belongs to both. Each selected memory frame is
 packed once per window, even when both owners are present. Global active IDs
-determine ownership across windows. The v3 sampler selects sparse
-observations only between adjacent Active IDs. Inference uses full Memory.
+determine ownership across windows. Stage 2 Long and inference use full
+references by default. For positive latent distance `d` the V2 spatial
+kernel is `2 ** ((d - 1) // 3)`. Partial cells average only valid observed
+pixels. Local Active ranks begin at zero in each window. Fractional Memory
+ranks interpolate adjacent Active time bounds. Window flanks extrapolate
+the endpoint coordinates. Compression and CAFN coverage use original IDs.
 
-The spatial kernel is the next power of two strictly above the distance in
-latent frames. Partial pooling cells stop at the observed box. The memory bank
-retains its original resolution. Memory ranges start at zero within the memory
-sequence. Attention shifts them by the active token count exactly once.
-
-In v3 and unadapted hierarchical inference, each window starts at local
-rank zero with the one-frame LTX cell and keyframe flag. Fractional Memory
-ranks interpolate the two neighboring Active time bounds. Across an inference
-window edge, translate the endpoint cell by the extra fractional time.
-Original latent distances determine compression. Legacy v1/v2 checkpoints
-retain their original dual-clock rotations and true-L0 convention.
-Each memory frame directly attends to its linked actives and its own tokens.
-The default `sdpa` backend normalizes all permitted keys together.
-Use `backend="reference"` only for small dense comparisons with memory.
+At each enabled video block the Active queries attend to the complete Active
+window and independently to their allowed Memory spans. Shared midpoints
+use a single K/V representation per window. Memory has no queries, reverse
+updates or FFN. CAFN provides one positive coefficient per block and Active.
+The sum `O_A + gate * O_M` enters the native LTX attention head gate and
+output projection, then the existing AdaLN residual. See the
+[Stage 2 guide](stage2.md) for initialization, supervision and logging.
 Windows without memory use the native LTX self-attention path. Stage 1 packs
 16 observed crops and 16 target slices in chronological order. The source
 IDs align RGB and GT. Stage 1 uses local ranks 0–15, including the first
@@ -56,25 +54,12 @@ optional memory. It blends the predicted velocities across overlapping windows,
 then calls `step_active` once on the complete active set. See the [training
 guide](training.md#joint-training) for how the same architecture is used in training.
 
-### Stage 2 reference utility
+### V1 checkpoint compatibility
 
-At selected video blocks the predictor reads normalized Q and grouped K/V
-before rotation, plus summaries of permitted observation frames. Source type,
-signed time difference, compression and noise levels enter the same small
-MLP. Each generated Active query can adjust the relative logits of all
-Active sources and its permitted Memory sources. Every legal edge receives the
-same local RoPE convention. The SDPA path gathers only permitted keys and
-uses the original head width. Only legacy adapters need doubled Q/K features
-to combine separate time coordinates in one softmax.
-
-During joint training the predictor sees detached features. Attention receives
-the actual bounded bias, and the loss sends the predictor the derivative of a
-local gradient target. LoRA receives the original flow gradient at that bias.
-The video block returns predictor outputs and the scalar penalty through
-non-reentrant checkpointing. Memory-free windows use native LTX attention.
-Hierarchical inference restores the predictor alongside LoRA and applies
-the bounded bias to full Memory. See the [Stage 2 guide](stage2.md) for
-the derivation and controlled validation.
+Historical Stage 2 metadata versions 1–3 keep the packed attention path
+and legacy clock. Versions 1 and 2 retain dual time coordinates. Version 3
+uses local coordinates and a joint Utility bias. The compression-only
+control changes just the pooling rule. V2 Stage 2 uses metadata version 4.
 
 ## Inference
 
@@ -130,10 +115,13 @@ the window size.
 Starting at the smallest depth D that fits one window, the sampler halves
 the temporal stride every S steps (`insertion_interval`, default 8). Each
 new frame starts from Gaussian noise outside the observation. Its sigma
-decreases linearly to zero at global step D × S + T. The hierarchical
-`denoising_steps` sets T (default 30). The CLI override `--denoising-steps`
-applies to the selected pipeline. The provisional `prompt_sigma` (0.5)
-only controls text AdaLN.
+falls by 1/30 per moving update. At `waiting_step` W (default 24), earlier
+frames pause at sigma 0.2. The last insertion reaches W at D × S + W, then
+all frames complete 30 − W updates together. The global end is D × S + 30.
+Use `--insertion-interval` and `--waiting-step` to vary these choices.
+Setting S to zero activates the entire timeline immediately. V2 uses a
+chronological random draw so each ID gets the same noise across ablations.
+The text prompt uses a fixed sigma of 0.5.
 
 All windows read the same state. Their velocities are blended linearly in
 FP32 before one Euler update per active frame. The DiT runs in BF16 by
@@ -215,9 +203,8 @@ Both calls return the native Transformer or its PEFT wrapper, callable with
 trainer checkpoints so the keys keep the official `diffusion_model.` prefix.
 The baseline uses the pinned [FlexibleStrategy][strategy] scalar LoRA setup
 at rank and alpha 32. Stage 1 and Stage 2 use the same video-only backbone
-with [per-module PEFT patterns](../models/lora.py). Video self-attention,
-text cross-attention and the shared video AdaLN projection use 128/128.
-FFN input and output use 64/64. The checkpoint stores both patterns and
+with [per-module PEFT patterns](../models/lora.py). Video self-attention, FFN and
+the shared video AdaLN projection use 128/128. Text cross-attention uses 64/64. The checkpoint stores both patterns and
 the full list of projection suffixes in `hicod_lora`. On restoration HiCoD
 checks the matched layers, dimensions and weights before the first pass.
 Fusion uses the supplied strength directly. Account for alpha/rank when

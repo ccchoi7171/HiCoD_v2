@@ -1,8 +1,15 @@
 # One 16-Active example per GPU per forward.
 stage: stage1
 base_config: configs/base.yaml
-# Video self/text attention and adaln_single.linear use the default pair.
-lora: {rank: 128, alpha: 128, dropout: 0.0, ffn_rank: 64, ffn_alpha: 64}
+# Self-attention and AdaLN use the default pair. Text cross-attention is smaller.
+lora:
+  rank: 128
+  alpha: 128
+  text_rank: 64
+  text_alpha: 64
+  ffn_rank: 128
+  ffn_alpha: 128
+  dropout: 0.0
 device: cuda
 precision: bf16
 seed: 1729
@@ -24,7 +31,13 @@ data:
 active_count: 16
 long_repeats: 3
 long_min_stride: 2
-noise_probabilities: {mixed: 0.80, pure: 0.20}
+# One forward samples one realizable point of the virtual hierarchical sampler.
+schedule:
+  cycle_steps: 30
+  insertion_intervals: [3, 6, 8, 9, 12, 15, 18, 21, 24, 27, 30]
+  waiting_steps: [12, 15, 18, 21, 24, 27]  # W=30 is an optional clean-anchor ablation.
+  mode_probabilities: {scheduled: 0.50, uniform: 0.30, independent: 0.20}
+  waiting_loss: exclude  # Paused Active frames remain inputs but do not own an FM target.
 prompt_sigma: 0.5  # Match the text AdaLN in configs/inference.yaml
 caption_dropout: 0.1
 
@@ -63,9 +76,11 @@ validate_every_epochs: 1
 short_limit: 0  # 0 uses the complete immutable training pool.
 long_limit: 0
 
-output_dir: outputs/stage1
+output_dir: outputs/v2/stage1
 resume: null
 overfit_manifest: null  # Restricted experiment entry points may supply a fixed train/validation manifest.
 render_validation: false
+render_on_error: stop
+render_timeout: 600  # Seconds allowed for one fixed validation render.
 save_every_samples: 5000  # First completed optimizer update at or beyond each boundary.
 log_every: 10

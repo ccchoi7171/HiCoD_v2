@@ -25,18 +25,31 @@ def save_config(output: Path, cfg: dict) -> None:
 
 
 def _probes(model) -> dict[str, torch.Tensor]:
-    """One actual B matrix per family and every Utility output projection."""
+    """Representative LoRA matrices and trainable Stage 2 output projections."""
     probes = {}
     for name, parameter in model.named_parameters():
         if not parameter.requires_grad:
             continue
-        if "hicod_utilities." in name and name.endswith(".output.weight"):
+        if (
+            "hicod_utilities." in name
+            and name.endswith(".output.weight")
+            or "hicod_fusion." in name
+            and name.endswith((".key.up.weight", ".value.up.weight", ".gate.mlp.2.weight", ".gate.raw"))
+        ):
             probes[name] = parameter
         elif ".lora_B." in name:
             for suffix in ("attn1.to_q", "attn2.to_q", "adaln_single.linear", "ff.net.0.proj", "ff.net.2"):
                 if f"{suffix}.lora_B." in name:
                     probes.setdefault(suffix, parameter)
     return probes
+
+
+def _probe_group(name: str) -> str:
+    if "hicod_utilities." in name:
+        return "utility"
+    if "hicod_fusion." in name:
+        return "fusion"
+    return "lora"
 
 
 @contextmanager
@@ -79,13 +92,22 @@ def update_metrics(optimizer, model, enabled: bool) -> Iterator[dict]:
         if any(not math.isfinite(x) for x in deltas.values()):
             raise FloatingPointError("Non-finite optimizer update")
         result["parameter_delta_norms"] = deltas
+        result["parameter_delta_groups"] = {
+            name: {
+                "probes": len(values),
+                "changed": sum(value > 0 for value in values),
+                "norm": math.sqrt(math.fsum(value * value for value in values)),
+            }
+            for name in ("lora", "fusion", "utility")
+            if (values := [value for key, value in deltas.items() if _probe_group(key) == name])
+        }
         for group in opt.param_groups:
             if not group["lr"]:
                 continue
-            utility = group.get("name") == "utility"
-            values = [d for key, d in deltas.items() if ("hicod_utilities." in key) == utility]
+            name = group.get("name", "lora")
+            values = [delta for key, delta in deltas.items() if _probe_group(key) == name]
             if values and not any(values):
-                raise RuntimeError(f"No measured parameter update in {group.get('name', 'lora')}")
+                raise RuntimeError(f"No measured parameter update in {name}")
 
     pre = optimizer.register_step_pre_hook(pre_step)
     post = optimizer.register_step_post_hook(post_step)

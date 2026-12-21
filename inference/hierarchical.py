@@ -10,6 +10,7 @@ from hicod.denoising import step_active
 from hicod.dit import predict_joint, prepare_joint_input
 from hicod.memory import ObservationMemoryBank, build_observation_memory
 from hicod.schedule import (
+    V2Schedule,
     active_ids,
     birth_depth,
     depth_bounds,
@@ -31,12 +32,17 @@ class JointConfig:
     noise_schedule: str
     blending: str
     prompt_sigma: float
+    schedule_version: str = "legacy"
+    waiting_step: int = 30
+    memory_compression: str = "v1"
 
     def __post_init__(self) -> None:
-        for key in ("max_active_frames", "window_size", "insertion_interval", "denoising_steps"):
+        for key in ("max_active_frames", "window_size", "denoising_steps"):
             value = getattr(self, key)
             if type(value) is not int or value < 1:
                 raise ValueError(f"{key} must be a positive integer")
+        if type(self.insertion_interval) is not int or self.insertion_interval < 0:
+            raise ValueError("insertion_interval must be a nonnegative integer")
         if self.window_size != self.max_active_frames:
             raise ValueError("window_size must equal max_active_frames")
         if type(self.window_overlap) is not int or not 0 <= 2 * self.window_overlap <= self.window_size:
@@ -45,6 +51,22 @@ class JointConfig:
             raise ValueError("Expected noise_schedule=linear and blending=linear_velocity")
         if type(self.prompt_sigma) not in (float, int) or not 0 <= self.prompt_sigma <= 1:
             raise ValueError("prompt_sigma must be in [0, 1]")
+        if self.schedule_version not in ("legacy", "v2"):
+            raise ValueError("schedule_version must be legacy or v2")
+        if self.schedule_version == "legacy" and self.insertion_interval < 1:
+            raise ValueError("Legacy inference requires a positive insertion_interval")
+        if self.schedule_version == "v2" and self.denoising_steps != 30:
+            raise ValueError("V2 inference uses one equal 30-step cycle per latent")
+        if self.schedule_version == "v2" and self.insertion_interval > self.denoising_steps:
+            raise ValueError("V2 insertion_interval cannot exceed the latent cycle")
+        if self.schedule_version == "v2" and self.max_active_frames > 16:
+            raise ValueError("V2 inference supports at most 16 simultaneous Active latents")
+        if self.schedule_version == "v2" and (
+            type(self.waiting_step) is not int or not 1 <= self.waiting_step <= self.denoising_steps
+        ):
+            raise ValueError("waiting_step must lie in [1, denoising_steps]")
+        if self.memory_compression not in ("v1", "v2", "off"):
+            raise ValueError("memory_compression must be v1, v2 or off")
 
 
 def linear_sigmas(
@@ -70,7 +92,7 @@ def window_weights(start: int, end: int, count: int, overlap: int) -> Tensor:
 
 
 @torch.inference_mode()
-def denoise_joint(
+def _denoise_common(
     model: LTXVideo,
     bank: ObservationMemoryBank,
     contexts: Tensor,
@@ -79,9 +101,10 @@ def denoise_joint(
     generator: torch.Generator,
     config: JointConfig,
     *,
-    stats: dict[str, int] | None = None,
+    v2: bool,
+    stats: dict[str, object] | None = None,
 ) -> Tensor:
-    """Return a chronological [1,C,N,H,W] canvas. Only the DiT is windowed."""
+    """Run one shared coordinate/window loop with the selected clock policy."""
     prompts = list(zip(contexts.split(1), masks.split(1), strict=True))
     if len(prompts) != 1 + int(guider.do_unconditional_generation()):
         raise ValueError("Expected one positive context and a negative context only for CFG")
@@ -92,40 +115,100 @@ def denoise_joint(
     device = generator.device
     first = initial_depth(count, config.max_active_frames)
     interval, steps = config.insertion_interval, config.denoising_steps
-    end_step = schedule_end(first, interval, steps)
+    schedule = V2Schedule(steps, interval, config.waiting_step) if v2 else None
+    end_step = schedule.end_step(first) if schedule is not None else schedule_end(first, interval, steps)
     window_calls = 0
     channels = bank.latent.shape[0]
     cells = bank.canvas_size[0] * bank.canvas_size[1]
     # Keep integration and blending in FP32. LTX casts model inputs to its configured precision.
     state = torch.empty((1, channels, count, *bank.canvas_size), device=device, dtype=torch.float32)
+    if v2:
+        # One chronological draw is both the state and the stable per-ID noise
+        # bank used by insertion ablations; no duplicate full canvas is kept.
+        state.normal_(generator=generator)
+    initialized = torch.zeros(count, dtype=torch.bool)
     births = torch.full((count,), -1, dtype=torch.long)
     y1, x1, y2, x2 = bank.box
+    executed_steps = 0
+    skipped_steps = 0
+    memory_tokens_by_depth: dict[str, int] = {}
+    fusion_first: dict[str, dict[str, float]] | None = None
+    fusion_last: dict[str, dict[str, float]] | None = None
     for depth in range(first, -1, -1):
         stride = 1 << depth
         ids = active_ids(count, depth)
-        # The odd multiples are exactly the newly activated frames, including any tail.
-        new = slice(0, count, stride) if depth == first else slice(stride, count, 2 * stride)
-        births[new] = depth
-        state[:, :, new].normal_(generator=generator)
-        state[0, :, new, y1:y2, x1:x2] = bank.latent[:, new]
+        if v2:
+            new_ids = tuple(frame for frame in ids if not initialized[frame])
+            if new_ids:
+                state[0, :, new_ids, y1:y2, x1:x2] = bank.latent[:, new_ids].to(state)
+                initialized[list(new_ids)] = True
+                births[list(new_ids)] = depth
+        else:
+            # Preserve the exact legacy draw order and strided normal_ calls.
+            new = slice(0, count, stride) if depth == first else slice(stride, count, 2 * stride)
+            births[new] = depth
+            state[:, :, new].normal_(generator=generator)
+            state[0, :, new, y1:y2, x1:x2] = bank.latent[:, new]
         active = state[:, :, ::stride]
         birth_depths = torch.tensor([birth_depth(i, first) for i in ids], dtype=torch.long)
         k = len(ids)
+        if schedule is None:
+            start_step, stop_step = depth_bounds(first, depth, interval, steps)
+        else:
+            start_step, stop_step = schedule.depth_bounds(first, depth)
+            if start_step == stop_step:
+                # K=0 births all frames together; coarser layouts exist only
+                # to initialize IDs and must not allocate unused Memory packs.
+                continue
         # The global active set and all references are immutable until the next insertion.
         windows = []
         weight_sum = torch.zeros(k, dtype=torch.float32)
         for start, stop in window_ranges(k, config.window_size, config.window_overlap):
             weights = window_weights(start, stop, k, config.window_overlap)
             weight_sum[start:stop] += weights
-            memory = build_observation_memory(bank, depth, ids, ids[start:stop], device) if depth else None
+            memory = (
+                build_observation_memory(
+                    bank,
+                    depth,
+                    ids,
+                    ids[start:stop],
+                    device,
+                    compression=config.memory_compression,
+                )
+                if depth and config.memory_compression != "off"
+                else None
+            )
             windows.append((start, stop, weights.to(device).view(-1, 1, 1), memory))
+        memory_tokens_by_depth[str(depth)] = sum(
+            memory.token_count for _, _, _, memory in windows if memory is not None
+        )
         if not (weight_sum > 0).all():
             raise RuntimeError("Incomplete active window coverage")
         divisor = weight_sum.to(device).view(-1, 1, 1)
-        start_step, stop_step = depth_bounds(first, depth, interval, steps)
-        sigmas = linear_sigmas(start_step, end_step, birth_depths, interval, steps)
+        if schedule is None:
+            sigmas = linear_sigmas(start_step, end_step, birth_depths, interval, steps)
+        else:
+            sigmas = torch.tensor(schedule.sigmas(start_step, ids, first), device=device, dtype=torch.float32)
+        moving_steps = (
+            [
+                step
+                for step in range(start_step, stop_step)
+                if schedule.sigmas(step, ids, first) != schedule.sigmas(step + 1, ids, first)
+            ]
+            if schedule is not None
+            else list(range(start_step, stop_step))
+        )
+        last_moving_step = moving_steps[-1] if moving_steps else None
         for step in range(start_step, stop_step):
-            next_sigmas = linear_sigmas(step + 1, end_step, birth_depths, interval, steps)
+            next_sigmas = (
+                linear_sigmas(step + 1, end_step, birth_depths, interval, steps)
+                if schedule is None
+                else torch.tensor(schedule.sigmas(step + 1, ids, first), device=device, dtype=torch.float32)
+            )
+            if schedule is not None and torch.equal(sigmas, next_sigmas):
+                skipped_steps += 1
+                sigmas = next_sigmas
+                continue
             full = prepare_joint_input(model, bank, active, ids, sigmas, local_time=local_time)
             accumulated = state.new_zeros((k, cells, channels))
             for start, stop, weight, memory in windows:
@@ -143,10 +226,37 @@ def denoise_joint(
                         time_stride=stride,
                     )
                 )
-                predictions = [
-                    predict_joint(model, window, context, mask, prompt_sigma=config.prompt_sigma).float()
-                    for context, mask in prompts
-                ]
+                probe = (
+                    v2
+                    and spec is not None
+                    and spec.get("version") == 4
+                    and memory is not None
+                    and start == 0
+                    and (fusion_first is None or (depth == 1 and step == last_moving_step))
+                )
+                captured: dict[int, dict[str, Tensor]] = {}
+                predictions = []
+                for prompt_index, (context, mask) in enumerate(prompts):
+                    predictions.append(
+                        predict_joint(
+                            model,
+                            window,
+                            context,
+                            mask,
+                            prompt_sigma=config.prompt_sigma,
+                            disable_memory=False,
+                            fusion_stats=captured if probe and prompt_index == 0 else None,
+                        ).float()
+                    )
+                if captured:
+                    serial = {
+                        str(block): {name: float(value.item()) for name, value in values.items()}
+                        for block, values in captured.items()
+                    }
+                    if fusion_first is None:
+                        fusion_first = serial
+                    if depth == 1 and step == last_moving_step:
+                        fusion_last = serial
                 window_calls += 1
                 velocity = guider.calculate(predictions[0], predictions[1] if len(predictions) == 2 else 0.0, 0.0, 0.0)
                 if not torch.isfinite(velocity).all():
@@ -162,8 +272,9 @@ def denoise_joint(
             if not torch.equal(active[0, :, :, y1:y2, x1:x2], bank.latent[:, :count:stride].to(device)):
                 raise RuntimeError(f"Observation drift at step {step}, depth {depth}")
             sigmas = next_sigmas
+            executed_steps += 1
             print(f"Joint step {step + 1}/{end_step}, depth {depth}, active {k}, windows {len(windows)}", flush=True)
-    if (births < 0).any() or sigmas.count_nonzero():
+    if (births < 0).any() or sigmas.count_nonzero() or (v2 and not initialized.all()):
         raise RuntimeError("Incomplete joint convergence")
     if stats is not None:
         stats.update(
@@ -172,5 +283,43 @@ def denoise_joint(
             global_denoising_steps=end_step,
             window_prediction_calls=window_calls,
             dit_forward_calls=window_calls * len(prompts),
+            executed_joint_steps=executed_steps,
+            skipped_waiting_steps=skipped_steps,
+            memory_window_tokens_by_depth=memory_tokens_by_depth,
+            fusion_first=fusion_first,
+            fusion_last=fusion_last,
         )
     return state
+
+
+def denoise_joint(
+    model: LTXVideo,
+    bank: ObservationMemoryBank,
+    contexts: Tensor,
+    masks: Tensor,
+    guider: MultiModalGuider,
+    generator: torch.Generator,
+    config: JointConfig,
+    *,
+    stats: dict[str, object] | None = None,
+) -> Tensor:
+    """Dispatch the checkpoint-compatible legacy or equal-cycle V2 sampler."""
+    spec = getattr(model, "stage2_spec", None)
+    version = spec.get("version") if isinstance(spec, dict) else None
+    if version == 4 and config.schedule_version != "v2":
+        raise ValueError("A V2 Stage 2 checkpoint requires the V2 equal-cycle schedule")
+    if version == 4 and config.memory_compression not in ("v2", "off"):
+        raise ValueError("A V2 Stage 2 checkpoint requires V2 Memory compression or the explicit off ablation")
+    if version is not None and version < 4 and config.schedule_version == "v2":
+        raise ValueError("A legacy Stage 2 checkpoint cannot use the V2 equal-cycle schedule")
+    return _denoise_common(
+        model,
+        bank,
+        contexts,
+        masks,
+        guider,
+        generator,
+        config,
+        v2=config.schedule_version == "v2",
+        stats=stats,
+    )

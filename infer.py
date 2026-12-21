@@ -19,11 +19,24 @@ def main() -> None:
     parser.add_argument("--observation-position", type=int, nargs=2, metavar=("X", "Y"))
     parser.add_argument("--observation-size", type=int, nargs=2, metavar=("HEIGHT", "WIDTH"))
     parser.add_argument("--guidance-scale", type=float)
+    parser.add_argument("--insertion-interval", type=int, help="Denoising steps between hierarchical insertions")
+    parser.add_argument(
+        "--waiting-step", type=int, dest="waiting_override", help="V2 pause after this many local steps"
+    )
+    parser.add_argument(
+        "--memory-policy",
+        choices=("auto", "v1", "compression_only", "v2", "off"),
+        help="Use the checkpoint's architecture, change V1 pooling only, or bypass Memory",
+    )
     parser.add_argument("--precision", choices=("bf16", "fp32"))
     args = vars(parser.parse_args())
     config = yaml.safe_load(project_path(args.pop("config")).read_text())
-    if (args["pipeline"] or config.get("pipeline")) == "hierarchical" and args["denoising_steps"] is not None:
-        config["hierarchical"]["denoising_steps"] = args.pop("denoising_steps")
+    if (args["pipeline"] or config.get("pipeline")) == "hierarchical":
+        for key in ("denoising_steps", "insertion_interval"):
+            if args[key] is not None:
+                config["hierarchical"][key] = args.pop(key)
+    elif args["insertion_interval"] is not None or args["waiting_override"] is not None:
+        parser.error("Insertion and waiting require hierarchical inference")
     config.update({key: value for key, value in args.items() if value is not None})
     if not config.get("input"):
         parser.error("Set input in the config or pass --input with a project-relative video path")

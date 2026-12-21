@@ -86,14 +86,47 @@ class JointTest(unittest.TestCase):
         self.assertFalse(grad[~g].any())
         self.assertTrue(grad.view(16, -1).abs().sum(-1).gt(0).all())
 
+        # Waiting Active frames remain available to attention but do not own
+        # an FM target. Only their loss/gradient rows are removed.
+        active_mask = torch.tensor([True] * 8 + [False] * 8)
+        masked = joint_loss(w, v, target, active_mask)
+        selected = g.view(16, -1)[:8]
+        expected = (
+            (v.view(16, -1, v.shape[-1])[:8][selected] - target.view(16, -1, target.shape[-1])[:8][selected])
+            .square()
+            .mean()
+        )
+        torch.testing.assert_close(masked, expected)
+        masked_grad = torch.autograd.grad(masked, v)[0].view(16, -1)
+        self.assertTrue(masked_grad[:8].abs().sum(-1).gt(0).all())
+        self.assertFalse(masked_grad[8:].any())
+        with self.assertRaisesRegex(ValueError, "generated active token"):
+            joint_loss(w, v, target, torch.zeros(16, dtype=torch.bool))
+
     def test_validation_uses_fixed_pairs_weighted_modes_and_frame_bins(self):
-        cfg = {"seed": 1729, "noise_probabilities": {"mixed": 0.8, "pure": 0.2}, "prompt_sigma": 0.5}
+        cfg = {
+            "seed": 1729,
+            "schedule": {
+                "cycle_steps": 30,
+                "insertion_intervals": [3, 6, 8, 9, 12, 15, 18, 21, 24, 27, 30],
+                "waiting_steps": [12, 15, 18, 21, 24, 27, 30],
+                "mode_probabilities": {"scheduled": 0.5, "uniform": 0.3, "independent": 0.2},
+                "waiting_loss": "exclude",
+            },
+            "prompt_sigma": 0.5,
+        }
         samples = [SimpleNamespace(split="validation", subset=name, id=name) for name in ("121f", "longvideos")]
 
         def fixed(sample, _, *, epoch, repeat):
             self.assertEqual((epoch, repeat), (-1, 0))
             stride = 1 if sample.subset == "121f" else 2
-            info = {"subset": sample.subset, "source": "tiny", "stride": stride, "mask_type": "test"}
+            info = {
+                "subset": sample.subset,
+                "source": "tiny",
+                "stride": stride,
+                "mask_type": "test",
+                "bbox": [1, 0, 3, 2],
+            }
             ids = tuple(stride * i for i in range(16))
             return Example(self.bank, ids, self.gt, self.eps, self.text, sample.id, info)
 
@@ -104,14 +137,59 @@ class JointTest(unittest.TestCase):
         self.assertTrue(
             self.model.training and state[0] == random.getstate() and torch.equal(state[1], torch.get_rng_state())
         )
+        self.assertEqual([row["id"] for row in first["samples"]], [s.id for s in samples])
         groups = first["groups"]
         self.assertEqual(set(groups["subset"]), {"121f", "longvideos"})
-        self.assertEqual(sum(r["count"] for r in groups["sigma"].values()), 64)
-        self.assertGreater(groups["sigma"]["1"]["count"], 0)
+        scored_frames = sum(r["count"] for r in groups["sigma"].values())
+        self.assertGreaterEqual(scored_frames, 64)
+        self.assertLessEqual(scored_frames, 96)
         self.assertAlmostEqual(
-            first["loss"], 0.8 * groups["mode"]["mixed"]["loss"] + 0.2 * groups["mode"]["pure"]["loss"]
+            first["loss"],
+            0.5 * groups["mode"]["scheduled"]["loss"]
+            + 0.3 * groups["mode"]["uniform"]["loss"]
+            + 0.2 * groups["mode"]["independent"]["loss"],
         )
+        self.assertGreater(groups["motion"]["moving"]["count"], 0)
+        self.assertNotIn("waiting", groups["motion"])
+        self.assertEqual(sum(row["count"] for row in groups["phase"].values()), 6)
         self.assertFalse(first["inference"])
+
+    def test_waiting_loss_policy_never_scores_clean_frames(self):
+        state = SimpleNamespace(
+            mode="scheduled",
+            sigmas=(0.0,) + (0.5,) * 15,
+            moving=(False,) + (True,) * 7 + (False,) * 8,
+            new=(False,) * 16,
+            q=0.5,
+            insertion_interval=8,
+            waiting_step=24,
+            phase="waiting",
+        )
+        example = Example(
+            self.bank,
+            tuple(range(16)),
+            self.gt,
+            self.eps,
+            self.text,
+            "waiting",
+            {},
+        )
+        schedule = {
+            "cycle_steps": 30,
+            "insertion_intervals": [8],
+            "waiting_steps": [24],
+            "mode_probabilities": {"scheduled": 1.0, "uniform": 0.0, "independent": 0.0},
+            "waiting_loss": "include",
+        }
+        with (
+            patch("training.stage1.active.sample_training_state", return_value=state),
+            patch("training.stage1.active.training_pair", return_value=("window", "target")),
+        ):
+            self.assertEqual(example.pair(self.model, {"schedule": schedule}), ("window", "target"))
+        self.assertFalse(example.info["loss_frames"][0])
+        self.assertTrue(all(example.info["loss_frames"][1:]))
+        self.assertEqual(example.info["moving_count"], 7)
+        self.assertEqual(example.info["loss_frame_count"], 15)
 
 
 if __name__ == "__main__":

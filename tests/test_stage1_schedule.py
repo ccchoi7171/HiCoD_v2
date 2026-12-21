@@ -65,6 +65,14 @@ class ScheduleTest(unittest.TestCase):
         runner._check_config({**cfg, "epochs": 20, "long_repeats": 1})
         with self.assertRaises(ValueError):
             runner._check_config({**cfg, "save_every": 1250})
+        invalid_wait = copy.deepcopy(cfg)
+        invalid_wait["schedule"]["waiting_loss"] = "score-clean"
+        with self.assertRaises(ValueError):
+            runner._check_config(invalid_wait)
+        invalid_modes = copy.deepcopy(cfg)
+        invalid_modes["schedule"]["mode_probabilities"] = {"scheduled": 1.0}
+        with self.assertRaises(ValueError):
+            runner._check_config(invalid_modes)
 
     def test_linear_lr_uses_optimizer_updates(self):
         cfg = config()
@@ -171,8 +179,11 @@ class ScheduleTest(unittest.TestCase):
             (final["epoch"], final["next_sample"], final["completed_samples"]),
             (5, 0, 20),
         )
-        self.assertEqual(final["history"], [[8, 4.0], [16, 3.0], [20, 2.0]])
-        self.assertEqual(final["best"], 2.0)
+        self.assertTrue(final["pending_validation"])
+        self.assertEqual(final["history"], [[8, 4.0], [16, 3.0]])
+        self.assertEqual(final["best"], 3.0)
+        self.assertEqual(validations[-1]["history"], [[8, 4.0], [16, 3.0], [20, 2.0]])
+        self.assertEqual(validations[-1]["best"], 2.0)
         self.assertEqual(final["scheduler"]["last_epoch"], 10)
         self.assertAlmostEqual(applied_lrs[0], 1e-4)
         self.assertAlmostEqual(applied_lrs[-1], 1.9e-5)
@@ -247,8 +258,15 @@ class ScheduleTest(unittest.TestCase):
         self.assertTrue(all("baseline" not in row for row in validations[1:]))
         self.assertEqual([row["epoch"] for row in events if row["event"] == "render"], list(range(11)))
         self.assertEqual([name for name, _state in saved], [f"epoch_{epoch:03d}.safetensors" for epoch in range(1, 11)])
-        self.assertEqual(saved[-1][1]["history"], [[epoch, 11.0 - epoch] for epoch in range(1, 11)])
-        self.assertEqual(saved[-1][1]["best"], 1.0)
+        self.assertTrue(saved[-1][1]["pending_validation"])
+        self.assertEqual(saved[-1][1]["history"], validations[-2]["history"])
+        self.assertEqual(validations[-1]["history"], [[epoch, 11.0 - epoch] for epoch in range(1, 11)])
+        self.assertEqual(validations[-1]["best"], 1.0)
+        for epoch in range(1, 11):
+            self.assertEqual(
+                [row["event"] for row in events if row.get("epoch") == epoch and row["event"] != "train"],
+                ["checkpoint", "validation", "render"],
+            )
 
     def test_overfit_resume_skips_baseline_and_finishes_exact_epoch_budget(self):
         cfg = config()
@@ -331,8 +349,10 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual([(row["epoch"], row.get("baseline")) for row in validations], [(10, None)])
         self.assertEqual([row["epoch"] for row in events if row["event"] == "render"], [10])
         self.assertEqual([(name, step_number) for name, step_number, _state in saved], [("epoch_010.safetensors", 10)])
-        self.assertEqual(saved[0][2]["history"][-1], [10, 1.0])
-        self.assertEqual(saved[0][2]["best"], 1.0)
+        self.assertTrue(saved[0][2]["pending_validation"])
+        self.assertEqual(saved[0][2]["history"][-1], [9, 2.0])
+        self.assertEqual(validations[-1]["history"][-1], [10, 1.0])
+        self.assertEqual(validations[-1]["best"], 1.0)
 
 
 if __name__ == "__main__":

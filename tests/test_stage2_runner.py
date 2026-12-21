@@ -19,17 +19,25 @@ from training.stage2.sampling import SamplerConfig
 
 
 class RunnerTest(unittest.TestCase):
-    def test_joint_group_uses_plan_seed_and_disables_utility_without_memory(
+    def test_memory_only_sampler_excludes_short_draws(self) -> None:
+        cfg = {
+            "sampling": {"active_count": 16, "short_per_long": 0.25, "insertion_probability": 0.2},
+            "training": {"train_lora": False},
+        }
+        self.assertEqual(runner._sampler(cfg).short_per_long, 0.0)
+        cfg["training"]["train_lora"] = True
+        self.assertEqual(runner._sampler(cfg).short_per_long, 0.25)
+
+    def test_joint_group_uses_plan_seed_for_memory_and_short_draws(
         self,
     ) -> None:
         parameter = torch.nn.Parameter(torch.tensor(1.0))
         groups = {
             "lora": [parameter],
-            "utility": [torch.nn.Parameter(torch.tensor(0.0))],
+            "fusion": [torch.nn.Parameter(torch.tensor(0.0))],
         }
         cfg = {
             "cpu_prefetch": False,
-            "utility": {"enabled": True},
             "max_grad_norm": 1.0,
         }
         model = SimpleNamespace(device=torch.device("cpu"))
@@ -45,14 +53,10 @@ class RunnerTest(unittest.TestCase):
             seen.append(seed)
             return decoded
 
-        def predict(*args, utility_mode, **kwargs):
-            seen.append(utility_mode)
+        def predict(*args, **kwargs):
             return torch.tensor(2.0, requires_grad=True), None
 
-        for memory, expected in (
-            (SimpleNamespace(token_count=3), "joint"),
-            (None, "off"),
-        ):
+        for memory in (SimpleNamespace(token_count=3), None):
             example = SimpleNamespace(
                 window=SimpleNamespace(memory=memory),
                 info={"losses": {"valid_groups": int(memory is not None)}},
@@ -67,13 +71,13 @@ class RunnerTest(unittest.TestCase):
                 plan = SimpleNamespace(seed=9182, sample_key="long/a")
                 result = runner._group(model, groups, cfg, [(object(), plan)], None, None, profile=False)
             self.assertEqual(result["effective_batch"], 1)
-            self.assertEqual(seen[-2:], [9182, expected])
+            self.assertEqual(seen[-1], 9182)
 
-    def test_first_utility_update_is_captured_after_lora_state_already_exists(self) -> None:
+    def test_first_fusion_update_is_captured_after_lora_state_already_exists(self) -> None:
         lora = torch.nn.Parameter(torch.tensor(1.0))
-        utility = torch.nn.Parameter(torch.tensor(0.0))
-        groups = {"lora": [lora], "utility": [utility]}
-        cfg = {"cpu_prefetch": False, "utility": {"enabled": True}, "max_grad_norm": 1.0}
+        fusion = torch.nn.Parameter(torch.tensor(0.0))
+        groups = {"lora": [lora], "fusion": [fusion]}
+        cfg = {"cpu_prefetch": False, "max_grad_norm": 1.0}
         model = SimpleNamespace(device=torch.device("cpu"))
         optimizer = SimpleNamespace(state={lora: {"step": 1}})
         example = SimpleNamespace(
@@ -85,8 +89,8 @@ class RunnerTest(unittest.TestCase):
             list(losses)
             self.assertEqual(count, 1)
             with torch.no_grad():
-                utility.add_(0.25)
-            _optimizer.state[utility] = {"step": 1}
+                fusion.add_(0.25)
+            _optimizer.state[fusion] = {"step": 1}
             return 1.0, 1.0, None
 
         with (
@@ -98,8 +102,8 @@ class RunnerTest(unittest.TestCase):
         ):
             plan = SimpleNamespace(seed=3, sample_key="long/a")
             result = runner._group(model, groups, cfg, [(object(), plan)], None, optimizer, profile=False)
-        self.assertEqual(result["utility_first_update"]["changed"], 1)
-        self.assertAlmostEqual(result["utility_first_update"]["delta_norm"], 0.25)
+        self.assertEqual(result["fusion_first_update"]["changed"], 1)
+        self.assertAlmostEqual(result["fusion_first_update"]["delta_norm"], 0.25)
 
     def test_training_validates_once_per_epoch_and_saves_at_sample_boundaries(
         self,
@@ -114,9 +118,10 @@ class RunnerTest(unittest.TestCase):
             "gradient_accumulation_steps": 4,
             "seed": 7,
             "learning_rate": 1e-5,
-            "utility_learning_rate": 1e-4,
+            "fusion_learning_rate": 1e-4,
             "weight_decay": 0.01,
             "max_grad_norm": 1.0,
+            "training": {"train_lora": True},
             "resume": None,
             "epochs": 2,
             "log_every": 99,
@@ -126,7 +131,7 @@ class RunnerTest(unittest.TestCase):
         training[("short/0", 16, "short")] = object()
         groups = {
             "lora": [torch.nn.Parameter(torch.tensor(0.0))],
-            "utility": [torch.nn.Parameter(torch.tensor(0.0))],
+            "fusion": [torch.nn.Parameter(torch.tensor(0.0))],
         }
         model = SimpleNamespace(device=torch.device("cpu"))
         report = {"fingerprint": "fingerprint", "members": {"train": ["ids"]}}
@@ -151,7 +156,7 @@ class RunnerTest(unittest.TestCase):
             return {
                 "loss": 1.0,
                 "grad_norm": 1.0,
-                "group_grad_norms": {"lora": 1.0, "utility": 1.0},
+                "group_grad_norms": {"lora": 1.0, "fusion": 1.0},
                 "effective_batch": 4,
                 "samples": [],
                 "seconds": 0.0,
@@ -161,7 +166,7 @@ class RunnerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)
             with (
-                patch.object(runner, "_signature", return_value={"stage": "stage2", "version": 3}),
+                patch.object(runner, "_signature", return_value={"stage": "stage2", "version": 4}),
                 patch.object(runner, "validation_spec", return_value={"policy": "fixed"}),
                 patch.object(runner, "_group", side_effect=group),
                 patch.object(
@@ -175,7 +180,7 @@ class RunnerTest(unittest.TestCase):
                     "_publish_checkpoint_alias",
                     side_effect=lambda source, alias: aliases.append((source.name, alias.name)),
                 ),
-                patch.object(runner, "_record"),
+                patch.object(runner, "_record") as record,
             ):
                 runner._train(model, groups, cfg, training, [object()], report, None, output)
 
@@ -185,14 +190,17 @@ class RunnerTest(unittest.TestCase):
             [
                 "sample_000000006.safetensors",
                 "sample_000000010.safetensors",
-                "last.safetensors",
+                "epoch_002.safetensors",
             ],
         )
         self.assertEqual([row["state"]["completed_samples"] for row in saved], [6, 10, 12])
-        self.assertEqual(saved[-1]["state"]["history"], [[6, 2.0], [12, 1.0]])
-        self.assertEqual(saved[-1]["state"]["best"], 1.0)
+        self.assertTrue(saved[-1]["state"]["pending_validation"])
+        self.assertEqual(saved[-1]["state"]["history"], [[6, 2.0]])
+        self.assertEqual(saved[-1]["state"]["best"], 2.0)
+        self.assertEqual(record.call_args.kwargs["history"], [[6, 2.0], [12, 1.0]])
+        self.assertEqual(record.call_args.kwargs["best_score"], 1.0)
         self.assertEqual(saved[-1]["lrs"], [1e-5, 1e-4])
-        self.assertTrue(all(row["signature"]["version"] == 3 for row in saved))
+        self.assertTrue(all(row["signature"]["version"] == 4 for row in saved))
         self.assertIn(("sample_000000006.safetensors", "last.safetensors"), aliases)
         self.assertEqual(aliases.count(("last.safetensors", "best.safetensors")), 2)
 
@@ -210,9 +218,10 @@ class RunnerTest(unittest.TestCase):
             "seed": 7,
             "learning_rate": 1e-5,
             "final_learning_rate": 5e-6,
-            "utility_learning_rate": 1e-4,
+            "fusion_learning_rate": 1e-4,
             "weight_decay": 0.01,
             "max_grad_norm": 1.0,
+            "training": {"train_lora": True},
             "resume": None,
             "epochs": 10,
             "log_every": 99,
@@ -227,7 +236,7 @@ class RunnerTest(unittest.TestCase):
         }
         groups = {
             "lora": [torch.nn.Parameter(torch.tensor(0.0))],
-            "utility": [torch.nn.Parameter(torch.tensor(0.0))],
+            "fusion": [torch.nn.Parameter(torch.tensor(0.0))],
         }
         model = SimpleNamespace(device=torch.device("cpu"))
         records, saved, aliases, profiles = [], [], [], []
@@ -239,7 +248,7 @@ class RunnerTest(unittest.TestCase):
             return {
                 "loss": 1.0,
                 "grad_norm": 1.0,
-                "group_grad_norms": {"lora": 1.0, "utility": 1.0},
+                "group_grad_norms": {"lora": 1.0, "fusion": 1.0},
                 "effective_batch": len(draws),
                 "samples": [{"losses": {"valid_groups": 1}}],
             }
@@ -247,7 +256,7 @@ class RunnerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)
             with (
-                patch.object(runner, "_signature", return_value={"stage": "stage2", "version": 3}),
+                patch.object(runner, "_signature", return_value={"stage": "stage2", "version": 4}),
                 patch.object(runner, "validation_spec", return_value={"policy": "fixed"}),
                 patch.object(
                     runner,
@@ -300,12 +309,24 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(profiles, [(2, True)] * 10)
         self.assertEqual([name for name, _state in saved], [f"epoch_{epoch:03d}.safetensors" for epoch in range(1, 11)])
         self.assertEqual(aliases.count(("last.safetensors", "best.safetensors")), 10)
-        self.assertEqual(saved[-1][1]["history"], [[epoch * 2, float(11 - epoch)] for epoch in range(1, 11)])
-        self.assertEqual(saved[-1][1]["best"], 1.0)
+        self.assertTrue(saved[-1][1]["pending_validation"])
+        self.assertEqual(saved[-1][1]["best"], 2.0)
         train = [row for row in records if row["event"] == "train"]
         self.assertEqual(train[0]["lr"], [1e-5, 1e-4])
         self.assertEqual(train[-1]["next_lr"], [5e-6, 1e-4])
         validations = [row for row in records if row["event"] == "validation"]
+        self.assertEqual(saved[-1][1]["history"], validations[-2]["history"])
+        self.assertEqual(validations[-1]["history"], [[epoch * 2, float(11 - epoch)] for epoch in range(1, 11)])
+        self.assertEqual(validations[-1]["best_score"], 1.0)
+        for epoch in range(1, 11):
+            self.assertEqual(
+                [
+                    row["event"]
+                    for row in records
+                    if row.get("epoch") == epoch and row["event"] in ("checkpoint", "validation", "render")
+                ],
+                ["checkpoint", "validation", "render"],
+            )
         self.assertEqual(
             [(row["epoch"], row.get("baseline", False), row["score"]) for row in validations],
             [(0, True, 11.0)] + [(epoch, False, float(11 - epoch)) for epoch in range(1, 11)],
@@ -425,7 +446,7 @@ class RunnerTest(unittest.TestCase):
             "gradient_accumulation_steps": 4,
             "seed": 7,
             "learning_rate": 1e-5,
-            "utility_learning_rate": 1e-4,
+            "fusion_learning_rate": 1e-4,
             "weight_decay": 0.01,
             "max_grad_norm": 1.0,
             "resume": "outputs/stage2/last.safetensors",
@@ -437,7 +458,7 @@ class RunnerTest(unittest.TestCase):
         training[("short/0", 16, "short")] = object()
         groups = {
             "lora": [torch.nn.Parameter(torch.tensor(0.0))],
-            "utility": [torch.nn.Parameter(torch.tensor(0.0))],
+            "fusion": [torch.nn.Parameter(torch.tensor(0.0))],
         }
         model = SimpleNamespace(device=torch.device("cpu"))
         consumed: list[str] = []
@@ -486,7 +507,7 @@ class RunnerTest(unittest.TestCase):
             output = Path(directory)
             (output / "split.json").write_text(json.dumps({"train": ["x"]}))
             with (
-                patch.object(runner, "_signature", return_value={"stage": "stage2", "version": 3}),
+                patch.object(runner, "_signature", return_value={"stage": "stage2", "version": 4}),
                 patch.object(runner, "validation_spec", return_value={"policy": "fixed"}),
                 patch.object(runner, "resume", side_effect=restore),
                 patch.object(runner.torch.optim.lr_scheduler, "LambdaLR", Scheduler),
@@ -501,7 +522,7 @@ class RunnerTest(unittest.TestCase):
                     ),
                 ),
                 patch.object(runner, "_publish_checkpoint_alias"),
-                patch.object(runner, "_record"),
+                patch.object(runner, "_record") as record,
             ):
                 runner._train(
                     model,
@@ -515,7 +536,8 @@ class RunnerTest(unittest.TestCase):
                 )
         self.assertEqual(len(consumed), 2)
         self.assertEqual(saved[-1][1]["completed_samples"], 12)
-        self.assertEqual(saved[-1][1]["history"], [[6, 2.0], [12, 1.0]])
+        self.assertEqual(saved[-1][1]["history"], [[6, 2.0]])
+        self.assertEqual(record.call_args.kwargs["history"], [[6, 2.0], [12, 1.0]])
         self.assertEqual(saved[-1][1]["scheduler"]["last_epoch"], 4)
 
     def test_overfit_resume_skips_baseline_and_finishes_tenth_epoch(self) -> None:
@@ -526,9 +548,10 @@ class RunnerTest(unittest.TestCase):
             "seed": 7,
             "learning_rate": 1e-5,
             "final_learning_rate": None,
-            "utility_learning_rate": 1e-4,
+            "fusion_learning_rate": 1e-4,
             "weight_decay": 0.01,
             "max_grad_norm": 1.0,
+            "training": {"train_lora": True},
             "resume": "outputs/overfit/stage2/last.safetensors",
             "epochs": 10,
             "log_every": 99,
@@ -540,7 +563,7 @@ class RunnerTest(unittest.TestCase):
         training = {("long/0", 100, "long"): object(), ("short/0", 16, "short"): object()}
         groups = {
             "lora": [torch.nn.Parameter(torch.tensor(0.0))],
-            "utility": [torch.nn.Parameter(torch.tensor(0.0))],
+            "fusion": [torch.nn.Parameter(torch.tensor(0.0))],
         }
         model = SimpleNamespace(device=torch.device("cpu"))
         records, saved = [], []
@@ -579,7 +602,7 @@ class RunnerTest(unittest.TestCase):
             return {
                 "loss": 1.0,
                 "grad_norm": 1.0,
-                "group_grad_norms": {"lora": 1.0, "utility": 1.0},
+                "group_grad_norms": {"lora": 1.0, "fusion": 1.0},
                 "effective_batch": len(draws),
                 "samples": [{"losses": {"valid_groups": 1}}],
             }
@@ -588,7 +611,7 @@ class RunnerTest(unittest.TestCase):
             output = Path(directory)
             (output / "split.json").write_text(json.dumps({"train": ["x"]}))
             with (
-                patch.object(runner, "_signature", return_value={"stage": "stage2", "version": 3}),
+                patch.object(runner, "_signature", return_value={"stage": "stage2", "version": 4}),
                 patch.object(runner, "validation_spec", return_value={"policy": "fixed"}),
                 patch.object(runner, "resume", side_effect=restore),
                 patch.object(runner.torch.optim.lr_scheduler, "LambdaLR", Scheduler),
@@ -618,8 +641,9 @@ class RunnerTest(unittest.TestCase):
                 )
         self.assertEqual(evaluate.call_count, 1)
         self.assertEqual(saved[-1][0], "epoch_010.safetensors")
-        self.assertEqual(saved[-1][1]["history"][-1], [20, 1.0])
-        self.assertEqual(saved[-1][1]["best"], 1.0)
+        self.assertEqual(saved[-1][1]["history"][-1], [18, 2.0])
+        self.assertEqual(records[-1]["history"][-1], [20, 1.0])
+        self.assertEqual(records[-1]["best_score"], 1.0)
         self.assertFalse(any(row["event"] == "validation" and row.get("baseline") for row in records))
 
     def test_fm_validation_value_is_strict(self) -> None:

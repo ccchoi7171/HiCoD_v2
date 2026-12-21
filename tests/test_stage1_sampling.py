@@ -11,6 +11,7 @@ from unittest.mock import patch
 import torch
 import yaml
 
+from hicod.schedule import TRAINING_MODES
 from training.stage1.active import Example
 from training.stage1.sampling import (
     MODES,
@@ -127,7 +128,7 @@ class Stage1SamplingTest(unittest.TestCase):
 
         with patch("training.stage1.active.training_pair", fake_pair):
             self.assertEqual(
-                example.pair(object(), {"noise_probabilities": PROBABILITIES})[:],
+                example.pair(object(), CONFIG, mode="scheduled")[:],
                 ("window", "target"),
             )
         self.assertEqual(captured["ids"], ids)
@@ -140,8 +141,11 @@ class Stage1SamplingTest(unittest.TestCase):
         self.assertEqual(report["long_repeat_duplicate_masks"], 0)
         self.assertEqual(report["active_count"], 16)
         self.assertEqual(report["long_min_stride"], 2)
-        self.assertEqual(set(report["modes"]), set(MODES))
-        self.assertEqual(set(report["pure_counts"]), set(range(1, 17)))
+        self.assertEqual(set(report["modes"]), set(TRAINING_MODES))
+        self.assertEqual(report["schedule"], CONFIG["schedule"])
+        self.assertEqual(set(report["phases"]), {"uniform", "independent", "insertion", "waiting", "final"})
+        self.assertGreater(report["moving_fraction"], 0)
+        self.assertLessEqual(report["moving_fraction"], 1)
         self.assertTrue(
             all(min(map(int, row["strides"])) >= 2 for key, row in report["temporal"].items() if key.startswith("long"))
         )

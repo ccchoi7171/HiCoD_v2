@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -12,11 +13,12 @@ import yaml
 from ltx_core.components.guiders import MultiModalGuider, MultiModalGuiderParams
 from ltx_core.tiling import DimensionSizeConfig, TileSizeConfig
 from ltx_trainer.media_utils import read_video, save_video
+from safetensors import safe_open
 
 from hicod.memory import ObservationMemoryBank
 from inference.baseline import denoise_baseline
 from inference.hierarchical import JointConfig, denoise_joint
-from models.ltx import LTXVideo, align_frames, project_path
+from models.ltx import LTXVideo, align_frames, project_path, stage2_metadata
 
 
 def resolve_position(
@@ -68,13 +70,78 @@ def validate_spatial_alignment(
         raise ValueError(f"Values must align to the VAE spatial grid: {', '.join(invalid)}")
 
 
+def resolve_joint(config: dict[str, Any], spec: dict | None) -> JointConfig | None:
+    """Select a compatible clock and memory path before loading the backbone.
+
+    A legacy adapter owns its original clock. The compression-only control
+    changes its pooling kernel while leaving attention and timestep logic intact.
+    """
+    policy = config.get("memory_policy", "auto")
+    if policy not in {"auto", "v1", "compression_only", "v2", "off"}:
+        raise ValueError("Unsupported memory_policy")
+    if config.get("pipeline", "baseline") != "hierarchical":
+        if spec or policy != "auto":
+            raise ValueError("Stage 2 and Memory policies require --pipeline hierarchical")
+        return None
+    requested = dict(config["hierarchical"])
+    if config.get("waiting_override") is not None:
+        requested["waiting_step"] = config["waiting_override"]
+    if spec and spec["version"] < 4:
+        if policy == "v2":
+            raise ValueError("Use a V2 fusion checkpoint for --memory-policy v2")
+        if config.get("waiting_override") is not None:
+            raise ValueError("Waiting is unavailable on the V1 clock")
+        preset = dict(spec["hierarchical"])
+        if spec["version"] == 3:
+            preset["insertion_interval"] = requested["insertion_interval"]
+        elif requested["insertion_interval"] != preset["insertion_interval"]:
+            raise ValueError("This legacy checkpoint requires its original insertion interval")
+        if any(
+            requested.get(key) != value
+            for key, value in preset.items()
+            if key not in {"schedule_version", "memory_compression", "waiting_step"}
+        ):
+            raise ValueError("Use the V1 checkpoint's hierarchical preset")
+        return JointConfig(
+            **{
+                **preset,
+                "schedule_version": "legacy",
+                "waiting_step": 30,
+                "memory_compression": {"compression_only": "v2", "off": "off"}.get(policy, "v1"),
+            }
+        )
+    if policy in ("v1", "compression_only"):
+        raise ValueError("The V1 and compression_only controls require a V1 Stage 2 checkpoint")
+    if not spec and policy == "v2":
+        raise ValueError("Memory K/V adapters and CAFN require a V2 Stage 2 checkpoint")
+    if spec:
+        preset = dict(spec["hierarchical"])
+        if requested.keys() != preset.keys():
+            raise ValueError("V2 checkpoint requires the complete V2 hierarchical configuration")
+        for key in ("insertion_interval", "waiting_step"):
+            preset[key] = requested[key]
+        if (
+            requested != preset
+            or requested.get("schedule_version") != "v2"
+            or requested.get("memory_compression") != "v2"
+        ):
+            raise ValueError("Use the V2 checkpoint's compatible hierarchical preset")
+    if policy == "off" or (spec is None and requested.get("schedule_version") == "v2"):
+        requested["memory_compression"] = "off"
+    return JointConfig(**requested)
+
+
 @torch.inference_mode()
 def run(config: dict[str, Any], *, input_path: Path, checkpoint: Path | None, output_path: Path) -> dict[str, Any]:
     started = time.perf_counter()
     pipeline = config.get("pipeline", "baseline")
     if pipeline not in ("baseline", "hierarchical"):
         raise ValueError("pipeline must be baseline or hierarchical")
-    joint = JointConfig(**config["hierarchical"]) if pipeline == "hierarchical" else None
+    spec = None
+    if checkpoint is not None:
+        with safe_open(checkpoint, framework="pt") as stream:
+            spec = stage2_metadata(stream.metadata() or {})
+    joint = resolve_joint(config, spec)
     device = torch.device(config.get("device", "cuda"))
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA was requested but is unavailable")
@@ -101,7 +168,11 @@ def run(config: dict[str, Any], *, input_path: Path, checkpoint: Path | None, ou
     if observation_size is not None:
         if len(observation_size) != 2:
             raise ValueError("observation_size must be [height, width]")
-        observation = F.interpolate(observation, size=tuple(observation_size), mode="bilinear", align_corners=False)
+        # The LTX writer interprets an entire float clip as 0..255 if even
+        # one interpolated pixel rounds above 1 before RGB compositing.
+        observation = F.interpolate(
+            observation, size=tuple(observation_size), mode="bilinear", align_corners=False
+        ).clamp_(0, 1)
     obs_h, obs_w = observation.shape[-2:]
     position = resolve_position(
         config.get("observation_position"),
@@ -151,15 +222,9 @@ def run(config: dict[str, Any], *, input_path: Path, checkpoint: Path | None, ou
     root = project_path(".")
     checkpoint_value = None if checkpoint is None else checkpoint.relative_to(root)
     model.load_transformer(adapter_path=checkpoint_value)
-    spec = getattr(model, "stage2_spec", None)
-    if spec:
-        preset = dict(spec["hierarchical"])
-        if spec["version"] == 3 and joint is not None:
-            # The joint sampler has no fixed insertion step. Permit cadence ablations.
-            preset["insertion_interval"] = joint.insertion_interval
-        if joint is None or preset != config["hierarchical"]:
-            raise ValueError("Use hierarchical inference with the Stage 2 checkpoint's compatible preset")
-    counts: dict[str, int] = {}
+    if spec != getattr(model, "stage2_spec", None):
+        raise ValueError("Checkpoint metadata changed during inference setup")
+    counts: dict[str, Any] = {}
     if joint is None:
         steps = int(config["denoising_steps"])
         generated_latent = denoise_baseline(
@@ -205,7 +270,8 @@ def run(config: dict[str, Any], *, input_path: Path, checkpoint: Path | None, ou
         "output": str(output_path.relative_to(root)),
     }
     effective_config = {
-        **config,
+        **{k: v for k, v in config.items() if k != "waiting_override"},
+        **({"hierarchical": asdict(joint)} if joint else {}),
         **paths,
     }
     settings = {

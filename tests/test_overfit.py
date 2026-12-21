@@ -33,6 +33,10 @@ def _sample(subset: str, number: int, split: str = "train"):
 
 
 class OverfitTest(unittest.TestCase):
+    def test_v2_default_does_not_reuse_the_legacy_v1_output(self):
+        self.assertEqual(overfit.DEFAULT, "outputs/v2_overfit75_25")
+        self.assertNotEqual(overfit.DEFAULT, "outputs/overfit75_25")
+
     def test_train_only_deterministic_and_unique_across_subsets(self):
         pool = [_sample("121f", i) for i in range(100)] + [_sample("longvideos", i) for i in range(60, 140)]
         pool.extend((_sample("121f", 501, "validation"), _sample("longvideos", 502, "test")))
@@ -53,6 +57,7 @@ class OverfitTest(unittest.TestCase):
             "outputs/stage1",
             "outputs/stage2",
             "outputs/checkpoints",
+            "outputs/v2",
         ):
             with self.assertRaises(ValueError):
                 overfit._experiment(unsafe)
@@ -109,6 +114,7 @@ class OverfitTest(unittest.TestCase):
         self.assertTrue(report["overfit_validation_reuses_train"])
         self.assertEqual(cfg["stage1_adapter"], overfit.DEFAULT + "/stage1/best.safetensors")
         self.assertEqual(cfg["sampling"]["short_per_long"], 3)
+        self.assertEqual((cfg["render_on_error"], cfg["render_timeout"]), ("skip", 600))
         self.assertEqual(
             yaml.safe_load((self.root / "configs/stage2.yaml").read_text())["sampling"]["short_per_long"],
             0.25,

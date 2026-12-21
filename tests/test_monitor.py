@@ -72,8 +72,9 @@ class MonitorTest(unittest.TestCase):
                     "seconds": 20.0,
                     "optimizer_s": 0.2,
                     "peak_allocated_gib": 51.0,
-                    "group_grad_norms": {"lora": 0.5},
+                    "group_grad_norms": {"lora": 0.5, "fusion": 0.25},
                     "utility_first_update": {"delta_norm": 0.01},
+                    "fusion_first_update": {"delta_norm": 0.02},
                     "samples": [
                         {
                             "subset": "121f",
@@ -95,6 +96,7 @@ class MonitorTest(unittest.TestCase):
                             "decoded_rgb_frames": 961,
                             "vae_input_frames": 1982,
                             "utility_signals": {"attention_bias": {"abs_mean": 0.001}},
+                            "fusion_signals": {"gate_mean": 0.5, "memory_rms": 0.25},
                             "losses": {"loss_fm": 1.0},
                         },
                     ],
@@ -123,6 +125,9 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(stage["gpu_memory_gib"]["peak_allocated_gib"], 51.0)
         self.assertEqual(stage["utility"]["first_update"], {"delta_norm": 0.01})
         self.assertEqual(stage["utility"]["latest_signals"]["attention_bias"]["abs_mean"], 0.001)
+        self.assertEqual(stage["gradients"]["fusion"]["latest"], 0.25)
+        self.assertEqual(stage["fusion"]["first_update"], {"delta_norm": 0.02})
+        self.assertEqual(stage["fusion"]["latest_signals"], {"gate_mean": 0.5, "memory_rms": 0.25})
         self.assertEqual(stage["stability"], {"failures": [], "nonfinite_records": 0})
         self.assertEqual(stage["invalid_or_partial_records"], 1)
         self.assertEqual(result["stages"]["stage2"]["status"], "pending")
@@ -181,6 +186,139 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(durations["validation_seconds"], 12.0)
         self.assertEqual(durations["render_seconds"], 3.0)
         self.assertEqual(durations["checkpoint_seconds"], 4.0)
+
+    def test_render_summary_exposes_v2_architecture_and_inference_diagnostics(self) -> None:
+        experiment = self.root / "outputs/experiment"
+        spec = {"version": 4, "compression": "v2", "fusion": {"mode": "cafn"}}
+        stats = {"maximum_total_tokens": 123, "fusion": {"0": {"memory_active_ratio": 0.1}}}
+        _write(
+            experiment / "stage2/train.jsonl",
+            [
+                {"event": "setup", "samples_per_epoch": 1, "config": {"epochs": 1}},
+                {
+                    "event": "render",
+                    "epoch": 0,
+                    "samples": [{"id": "a", "stage2_spec": spec, "inference_stats": stats}],
+                },
+            ],
+        )
+        renders = monitor.summarize(experiment)["stages"]["stage2"]["renders"]
+        self.assertEqual(renders["inference_samples"], 1)
+        self.assertEqual(renders["latest_stage2_spec"], spec)
+        self.assertEqual(renders["latest_inference_stats"], stats)
+
+    def test_resume_discards_superseded_steps_and_their_measurements(self) -> None:
+        experiment = self.root / "outputs/experiment"
+        config = {"epochs": 3, "batch_size": 1, "gradient_accumulation_steps": 2}
+        _write(
+            experiment / "stage1/train.jsonl",
+            [
+                {"event": "setup", "resumed_step": 0, "samples_per_epoch": 4, "config": config},
+                {"event": "train", "step": 1, "completed_samples": 2, "effective_batch": 2, "seconds": 2, "loss": 1},
+                {"event": "train", "step": 2, "completed_samples": 4, "effective_batch": 2, "seconds": 2, "loss": 2},
+                {"event": "checkpoint", "step": 4, "epoch": 2, "completed_samples": 8},
+                {"event": "validation", "step": 4, "epoch": 2, "completed_samples": 8, "loss": 2},
+                {"event": "render", "epoch": 2, "samples": [{"id": "kept"}], "seconds": 1},
+                {
+                    "event": "train",
+                    "step": 5,
+                    "completed_samples": 10,
+                    "effective_batch": 2,
+                    "seconds": 200,
+                    "loss": 99,
+                },
+                {
+                    "event": "train",
+                    "step": 6,
+                    "completed_samples": 12,
+                    "effective_batch": 2,
+                    "seconds": 200,
+                    "loss": 99,
+                },
+                {"event": "setup", "resumed_step": 4, "samples_per_epoch": 4, "config": config},
+                {"event": "train", "step": 5, "completed_samples": 10, "effective_batch": 2, "seconds": 4, "loss": 3},
+            ],
+        )
+        stage = monitor.summarize(experiment)["stages"]["stage1"]
+        self.assertEqual(stage["samples"]["completed"], 10)
+        self.assertEqual(stage["updates"]["completed"], 5)
+        self.assertEqual(stage["updates"]["logged"], 3)
+        self.assertEqual(stage["loss"]["max"], 3.0)
+        self.assertEqual(stage["eta"]["sample_seconds"], 8 / 6)
+        self.assertEqual(stage["superseded_records"], 3)
+        self.assertEqual(stage["renders"]["successful_samples"], 1)
+
+    def test_completion_requires_checkpoint_validation_and_render_in_either_order(self) -> None:
+        experiment = self.root / "outputs/experiment"
+        config = {
+            "epochs": 1,
+            "batch_size": 1,
+            "gradient_accumulation_steps": 2,
+            "render_validation": True,
+        }
+        setup = {"event": "setup", "resumed_step": 0, "samples_per_epoch": 4, "config": config}
+        checkpoint = {"event": "checkpoint", "step": 2, "epoch": 1, "completed_samples": 4}
+        validation = {"event": "validation", "step": 2, "epoch": 1, "completed_samples": 4, "loss": 1}
+        skipped = {"id": "skip", "reason": "ffmpeg", "signal": 7, "returncode": -7}
+        render = {
+            "event": "render",
+            "epoch": 1,
+            "samples": [{"id": "success"}],
+            "skipped": [skipped],
+            "seconds": 1,
+        }
+        for index, ordered in enumerate(([checkpoint, validation, render], [validation, render, checkpoint])):
+            with self.subTest(order=index):
+                _write(experiment / "stage1/train.jsonl", [setup, *ordered])
+                stage = monitor.summarize(experiment)["stages"]["stage1"]
+                self.assertEqual(stage["status"], "completed")
+                self.assertEqual(
+                    stage["completion"], {"checkpoint": True, "validation": True, "render": True, "ready": True}
+                )
+                self.assertEqual(stage["renders"]["successful_samples"], 1)
+                self.assertEqual(stage["renders"]["skipped_samples"], 1)
+                self.assertEqual(stage["renders"]["latest_skipped"], skipped)
+
+        _write(experiment / "stage1/train.jsonl", [setup, checkpoint])
+        stage = monitor.summarize(experiment)["stages"]["stage1"]
+        self.assertEqual(stage["status"], "running")
+        self.assertFalse(stage["completion"]["validation"])
+        self.assertFalse(stage["completion"]["render"])
+        self.assertFalse(stage["completion"]["ready"])
+
+    def test_resume_pending_phase_removes_only_same_step_postprocessing(self) -> None:
+        experiment = self.root / "outputs/experiment"
+        config = {"epochs": 3, "batch_size": 1, "gradient_accumulation_steps": 2, "render_validation": True}
+        prefix = [
+            {"event": "setup", "resumed_step": 0, "samples_per_epoch": 4, "config": config},
+            {"event": "checkpoint", "step": 2, "epoch": 1, "completed_samples": 4},
+            {"event": "validation", "step": 2, "epoch": 1, "completed_samples": 4, "loss": 1},
+            {"event": "render", "epoch": 1, "samples": [{"id": "epoch1"}]},
+            {"event": "checkpoint", "step": 4, "epoch": 2, "completed_samples": 8},
+            {"event": "validation", "step": 4, "epoch": 2, "completed_samples": 8, "loss": 2},
+            {"event": "render", "epoch": 2, "samples": [{"id": "epoch2"}]},
+        ]
+        for pending_validation, expected_validations in ((True, 1), (False, 2)):
+            with self.subTest(pending_validation=pending_validation):
+                _write(
+                    experiment / "stage1/train.jsonl",
+                    [
+                        *prefix,
+                        {
+                            "event": "setup",
+                            "resumed_step": 4,
+                            "pending_validation": pending_validation,
+                            "pending_render": not pending_validation,
+                            "samples_per_epoch": 4,
+                            "config": config,
+                        },
+                    ],
+                )
+                stage = monitor.summarize(experiment)["stages"]["stage1"]
+                self.assertEqual(stage["validation"]["count"], expected_validations)
+                self.assertEqual(stage["renders"]["count"], 1)
+                self.assertEqual(stage["renders"]["successful_samples"], 1)
+                self.assertEqual(stage["renders"]["skipped_samples"], 0)
 
     def test_supervisor_failure_overrides_pending_logs_and_is_preserved(self) -> None:
         experiment = self.root / "outputs/experiment"

@@ -26,7 +26,10 @@ def batches(dataset: CachedDataset, cfg: dict, consumed: int) -> Iterator[dict]:
     size = cfg["batch_size"]
     distributed = torch.distributed.is_initialized()
     sampler = DistributedSampler(
-        dataset, seed=cfg["seed"], num_replicas=None if distributed else 1, rank=None if distributed else 0
+        dataset,
+        seed=cfg["seed"],
+        num_replicas=None if distributed else 1,
+        rank=None if distributed else 0,
     )
     epoch, offset = divmod(consumed, (len(sampler) + size - 1) // size)
     # Spawn after CUDA initialization without inheriting CUDA or codec thread pools.
@@ -110,7 +113,7 @@ def save_checkpoint(
     data_spec: dict,
     *,
     stage_state: dict | None = None,
-) -> None:
+) -> str:
     """Publish portable adapter weights and matching local optimizer/RNG state."""
     path.parent.mkdir(parents=True, exist_ok=True)
     token = uuid4().hex
@@ -124,17 +127,26 @@ def save_checkpoint(
         encoded = json.dumps(model.stage2_spec, allow_nan=False)
         stage2_metadata({"hicod_stage2": encoded, "hicod_lora": "present"})
         version = model.stage2_spec["version"]
-        name = "correction" if version == 1 else "utility"
+        name = "correction" if version == 1 else "utility" if version in (2, 3) else "fusion"
         config = model.stage2_spec[name]
-        if config["enabled"]:
+        if config.get("enabled", True):
             base = model.load_transformer().get_base_model()
-            modules = getattr(base, "hicod_corrections" if version == 1 else "hicod_utilities", None)
+            attribute = {
+                "correction": "hicod_corrections",
+                "utility": "hicod_utilities",
+                "fusion": "hicod_fusion",
+            }[name]
+            modules = getattr(base, attribute, None)
             if not modules:
                 raise ValueError(f"Cannot save an incomplete Stage 2 {name}")
             weights.update({f"{name}." + key: value.contiguous().cpu() for key, value in modules.state_dict().items()})
     if not all(torch.isfinite(t).all() for t in weights.values()):
         raise FloatingPointError("Non-finite adapter weights")
-    metadata = {"hicod_lora": lora.model_dump_json(), "step": str(step), "run_id": token}
+    metadata = {
+        "hicod_lora": lora.model_dump_json(),
+        "step": str(step),
+        "run_id": token,
+    }
     state = {
         "step": step,
         "run_id": token,
@@ -156,6 +168,7 @@ def save_checkpoint(
     torch.save(state, tmp_state)
     tmp_state.replace(state_path)
     tmp.replace(path)
+    return token
 
 
 def resume(
@@ -173,7 +186,9 @@ def resume(
     if state["data"] != data_spec:
         raise ValueError("Dataset, mask, window, distributed size, batching or seed changed since checkpoint")
     if stage_state is not None:
-        stage_state.update(state["stage2" if data_spec.get("stage") == "stage2" else "stage1"])
+        from training.validation import checkpoint_progress
+
+        stage_state.update(checkpoint_progress(path, state))
     optimizer.load_state_dict(state["optimizer"])
     torch.set_rng_state(state["rng"])
     if device.type == "cuda" and state["cuda_rng"] is not None:
@@ -257,7 +272,10 @@ def train(cfg: dict[str, Any]) -> None:
             stream.write(line + "\n")
 
     dataset = CachedDataset(
-        cfg["dataset"], seed=cfg["seed"], long_window=cfg["long_window"], mask_config=cfg["spatial_mask"]
+        cfg["dataset"],
+        seed=cfg["seed"],
+        long_window=cfg["long_window"],
+        mask_config=cfg["spatial_mask"],
     )
     data_spec = {key: cfg[key] for key in ("seed", "batch_size", "gradient_accumulation_steps")}
     data_spec.update(
@@ -338,7 +356,16 @@ def train(cfg: dict[str, Any]) -> None:
             latent_shape=shape,
         )
         if validation is not None and step % cfg["validate_every"] == 0:
-            record(event="validation", step=step, loss=validate(model, validation, sampler, cfg["seed"]))
+            record(
+                event="validation",
+                step=step,
+                loss=validate(model, validation, sampler, cfg["seed"]),
+            )
         if step % cfg["save_every"] == 0 or step == steps:
             save_checkpoint(checkpoint, model, optimizer, step, device, data_spec)
-            record(event="checkpoint", step=step, path=cfg["checkpoint"], elapsed=time.perf_counter() - started)
+            record(
+                event="checkpoint",
+                step=step,
+                path=cfg["checkpoint"],
+                elapsed=time.perf_counter() - started,
+            )

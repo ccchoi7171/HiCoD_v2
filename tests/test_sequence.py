@@ -1,5 +1,6 @@
 """Checks for the fresh, unattended two-stage experiment and its failure gates."""
 
+import fcntl
 import json
 import os
 import tempfile
@@ -35,7 +36,7 @@ class SequenceTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(RuntimeError, "checkpoint mismatch"):
                 sequence.run("outputs/fixture")
-            train.assert_called_once_with(self.root, "stage1")
+            train.assert_called_once_with(self.root, "stage1", resume=False, render_on_error=None, render_timeout=None)
             self.assertEqual(json.loads((self.root / "status.json").read_text())["status"], "failed")
             with self.assertRaises(FileExistsError):
                 sequence.run("outputs/fixture")
@@ -61,7 +62,7 @@ class SequenceTests(unittest.TestCase):
         for epoch in range(3):
             videos = out / "validation" / f"epoch_{epoch:03d}"
             videos.mkdir(parents=True)
-            (videos / "summary.json").write_text("{}")
+            (videos / "summary.json").write_text(json.dumps({"epoch": epoch, "samples": [{"id": "a"}]}))
             (videos / "a.mp4").write_bytes(b"test")
             records += [{"event": "validation", "epoch": epoch, "loss": 1.0}, {"event": "render", "epoch": epoch}]
             if epoch:
@@ -107,6 +108,136 @@ class SequenceTests(unittest.TestCase):
         (out / "best.pt").hardlink_to(out / "last.pt")
         with self.assertRaisesRegex(RuntimeError, "Best does not match"):
             sequence._completed(root, "stage1", selected)
+
+    def test_only_explicitly_skipped_renders_can_be_missing(self):
+        output = self.root / "stage1"
+        directory = output / "validation/epoch_001"
+        directory.mkdir(parents=True)
+        (directory / "a.mp4").write_bytes(b"video")
+        report = {"epoch": 1, "samples": [{"id": "a"}], "policy": "skip", "skipped": [{"id": "b", "reason": "SIGBUS"}]}
+        summary = directory / "summary.json"
+        summary.write_text(json.dumps(report))
+        sequence._check_render(output, 1, ["a", "b"])
+        invalid_reports: list[dict] = [
+            {"policy": "stop"},
+            {"stopped": True},
+            {"skipped": []},
+            {"skipped": [{"id": "b"}]},
+            {"samples": [{"id": "b"}]},
+        ]
+        for invalid in invalid_reports:
+            summary.write_text(json.dumps({**report, **invalid}))
+            with self.assertRaisesRegex(RuntimeError, "inconsistent"):
+                sequence._check_render(output, 1, ["a", "b"])
+        summary.write_text(json.dumps(report))
+        (directory / "a.mp4").unlink()
+        with self.assertRaisesRegex(RuntimeError, "inconsistent"):
+            sequence._check_render(output, 1, ["a", "b"])
+
+    def test_v2_render_must_preserve_the_exact_architecture_contract(self):
+        output = self.root / "stage2"
+        directory = output / "validation/epoch_000"
+        directory.mkdir(parents=True)
+        (directory / "a.mp4").write_bytes(b"video")
+        hierarchy = {"max_active_frames": 16}
+        fusion = {"mode": "cafn", "rank": 32}
+        cfg = {"hierarchical": hierarchy, "compression": "v2", "fusion": fusion}
+        spec = {
+            "version": 4,
+            "base": {"backbone": "test"},
+            "hierarchical": hierarchy,
+            "compression": "v2",
+            "fusion": fusion,
+        }
+        summary = directory / "summary.json"
+        summary.write_text(json.dumps({"epoch": 0, "samples": [{"id": "a"}], "stage2_spec": spec}))
+        sequence._check_render(output, 0, ["a"], cfg)
+        spec["compression"] = "v1"
+        summary.write_text(json.dumps({"epoch": 0, "samples": [{"id": "a"}], "stage2_spec": spec}))
+        with self.assertRaisesRegex(RuntimeError, "architecture metadata mismatch"):
+            sequence._check_render(output, 0, ["a"], cfg)
+
+    def test_explicit_resume_rechecks_stage1_before_advancing(self):
+        (self.root / "configs").mkdir()
+        (self.root / "configs/stage1.yaml").write_text("epochs: 10\n")
+        status = self.root / "status.json"
+        status.write_text(json.dumps({"status": "failed", "stage": "stage1"}))
+        calls = []
+        with (
+            patch.dict(os.environ, CUDA_VISIBLE_DEVICES="0", WORLD_SIZE="1"),
+            patch.object(sequence.overfit, "_experiment", return_value=self.root),
+            patch.object(sequence, "_selection", return_value={"fingerprint": "abc"}),
+            patch.object(monitor, "resource_snapshot", return_value={"gpu": {"name": "H100", "memory_used_mib": 0}}),
+            patch.object(sequence, "_checkpoint", return_value={"epoch": 2}),
+            patch.object(sequence, "_run", side_effect=lambda root, stage, **kw: calls.append((stage, kw["resume"]))),
+            patch.object(
+                sequence, "_completed", side_effect=lambda root, stage, selected: calls.append((stage, "checked"))
+            ),
+        ):
+            sequence.run("outputs/fixture", resume=True)
+            self.assertEqual(calls, [("stage1", True), ("stage1", "checked"), ("stage2", False), ("stage2", "checked")])
+            with self.assertRaisesRegex(ValueError, "interrupted"):
+                sequence.run("outputs/fixture", resume=True)
+
+    def test_stage2_failure_before_first_save_restarts_from_verified_stage1(self):
+        (self.root / "status.json").write_text(json.dumps({"status": "failed", "stage": "stage2"}))
+        stage = self.root / "stage2"
+        stage.mkdir()
+        (stage / "train.jsonl").write_text("prior events\n")
+        console = self.root / "stage2.console.log"
+        console.write_text("prior error\n")
+        calls = []
+        with (
+            patch.dict(os.environ, CUDA_VISIBLE_DEVICES="0", WORLD_SIZE="1"),
+            patch.object(sequence.overfit, "_experiment", return_value=self.root),
+            patch.object(sequence, "_selection", return_value={"fingerprint": "abc"}),
+            patch.object(monitor, "resource_snapshot", return_value={"gpu": {"name": "H100", "memory_used_mib": 0}}),
+            patch.object(sequence, "_run", side_effect=lambda root, stage, **kw: calls.append((stage, kw["resume"]))),
+            patch.object(
+                sequence, "_completed", side_effect=lambda root, stage, selected: calls.append((stage, "checked"))
+            ),
+        ):
+            sequence.run("outputs/fixture", resume=True, render_on_error="skip")
+        self.assertEqual(calls, [("stage1", "checked"), ("stage2", False), ("stage2", "checked")])
+        self.assertFalse(stage.exists() or console.exists())
+        (archive,) = (self.root / "recovery").glob("stage2-start-*")
+        self.assertEqual((archive / "stage2/train.jsonl").read_text(), "prior events\n")
+        self.assertEqual((archive / console.name).read_text(), "prior error\n")
+
+    def test_stage2_retry_protects_writers_and_partial_pairs(self):
+        stage = self.root / "stage2"
+        stage.mkdir()
+        with (stage / ".stage2.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaises(BlockingIOError):
+                sequence._retry_stage2_start(self.root)
+        (stage / "epoch_001.safetensors").write_bytes(b"partial")
+        self.assertFalse(sequence._retry_stage2_start(self.root))
+        self.assertEqual((stage / "epoch_001.safetensors").read_bytes(), b"partial")
+        self.assertFalse((self.root / "recovery").exists())
+
+    def test_resumed_command_appends_log_and_forwards_policy(self):
+        log = self.root / "stage2.console.log"
+        log.write_text("prior run\n")
+        with (
+            patch.object(sequence, "project_path", return_value=self.base),
+            patch.object(sequence.subprocess, "Popen") as launch,
+        ):
+            launch.return_value.__enter__.return_value.returncode = 0
+            sequence._run(self.root, "stage2", resume=True, render_on_error="skip", render_timeout=60)
+        command = launch.call_args.args[0]
+        self.assertEqual(
+            command[-6:],
+            [
+                "--resume",
+                "outputs/fixture/stage2/last.safetensors",
+                "--render-on-error",
+                "skip",
+                "--render-timeout",
+                "60",
+            ],
+        )
+        self.assertEqual(log.read_text(), "prior run\n")
 
     def test_actual_parameter_change_and_hook_cleanup(self):
         model = torch.nn.Module()

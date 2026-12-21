@@ -1,9 +1,10 @@
-"""CPU contracts for fixed memorization-validation video rendering."""
+"""CPU contracts for process-isolated validation rendering."""
 
 from __future__ import annotations
 
 import json
 import random
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,7 +13,14 @@ from unittest.mock import patch
 
 import torch
 
-from training.render import _pixel_mask, render_validation
+from training.render import (
+    RenderChildError,
+    _ChildFailure,
+    _decode_in_child,
+    _failure,
+    _pixel_mask,
+    render_validation,
+)
 
 
 class _Model(torch.nn.Module):
@@ -21,12 +29,72 @@ class _Model(torch.nn.Module):
         self.device = torch.device("cpu")
         self.scale_factors = SimpleNamespace(time=8, height=32, width=32)
 
-    def decode_video(self, latent, *, generator):
-        del latent, generator
-        return torch.zeros((1, 3, 121, 768, 768))
-
 
 class RenderValidationTest(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.model = _Model().train()
+        self.metadata = {
+            "generation_mask": torch.ones((24, 24), dtype=torch.bool),
+            "mask_type": "All Directions",
+            "actual_generation_ratio": 1.0,
+            "bbox_pixel": [0, 0, 32, 32],
+        }
+        bank = SimpleNamespace(box=(0, 0, 1, 1), latent=torch.zeros((1, 1, 1, 1)))
+        self.example = SimpleNamespace(bank=bank, text=(torch.empty(1), torch.empty(1)))
+
+    def _sample(self, identifier: str):
+        video = self.root / f"{identifier}.mp4"
+        video.touch()
+        return SimpleNamespace(subset="121f", split="validation", id=identifier, video=video)
+
+    def _config(self, **values):
+        return {
+            "seed": 7,
+            "base_config": "configs/base.yaml",
+            "device": "cpu",
+            "precision": "fp32",
+            "sampling": {"active_count": 16},
+            "hierarchical": _hierarchy(),
+            **values,
+        }
+
+    def _run(self, samples, side_effect, *, prepare_effect=None, epoch=2, **config):
+        seen = []
+
+        def read(_sample, settings, *, epoch, repeat):
+            seen.append((settings["active_count"], epoch, repeat))
+            return SimpleNamespace(metadata=self.metadata)
+
+        def denoise(_model, _bank, *_args, **_kwargs):
+            generator = _args[-2]
+            seen.append(generator.initial_seed())
+            _kwargs["stats"].update({"maximum_total_tokens": 123})
+            return torch.zeros((1, 1, 1, 1, 1))
+
+        def resolve(value):
+            if value == ".":
+                return self.root
+            path = Path(value)
+            return path if path.is_absolute() else self.root / path
+
+        prepare_patch = (
+            patch("training.render.prepare", return_value=self.example)
+            if prepare_effect is None
+            else patch("training.render.prepare", side_effect=prepare_effect)
+        )
+        with (
+            patch("training.render.read_draw", side_effect=read),
+            prepare_patch,
+            patch("training.render.denoise_joint", side_effect=denoise),
+            patch("training.render._decode_in_child", side_effect=side_effect),
+            patch("training.render.cleanup_accelerator_memory"),
+            patch("training.render.project_path", side_effect=resolve),
+        ):
+            return render_validation(self.model, samples, self._config(**config), self.root, epoch), seen
+
     def test_pixel_mask_expands_exact_latent_cells(self):
         mask = torch.zeros((24, 24), dtype=torch.bool)
         mask[1, 2] = True
@@ -36,78 +104,218 @@ class RenderValidationTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "align"):
             _pixel_mask(mask, (32, 32), (512, 768))
 
-    def test_render_uses_fixed_draw_local_noise_and_restores_state(self):
-        model = _Model().train()
-        sample = SimpleNamespace(subset="121f", split="validation", id="video-a", video=Path("source.mp4"))
-        metadata = {
-            "generation_mask": torch.ones((24, 24), dtype=torch.bool),
-            "mask_type": "All Directions",
-            "actual_generation_ratio": 1.0,
-            "bbox_pixel": [0, 0, 32, 32],
+    def test_partial_success_records_sigbus_and_continues(self):
+        samples = [self._sample(value) for value in ("a", "b", "c")]
+        success = lambda identifier: {
+            "status": "ok",
+            "id": identifier,
+            "output": f"outputs/{identifier}.mp4",
+            "frames": 121,
+            "fps": 24.0,
+            "generated_pixels_per_frame": 1,
+            "generated_rgb_mse": 0.25,
+            "generated_rgb_psnr": 6.0,
+            "max_observed_rgb_error": 0.0,
         }
-        bank = SimpleNamespace(
-            box=(0, 0, 1, 1),
-            latent=torch.zeros((128, 16, 1, 1)),
+        failure = _failure("b", "bus error", returncode=-7)
+        report, seen = self._run(
+            samples,
+            [success("a"), failure, success("c")],
+            overfit_manifest="outputs/run/manifest.json",
+            _validation_id="fixed-three",
         )
-        example = SimpleNamespace(
-            bank=bank,
-            text=(torch.empty(1), torch.empty(1)),
+        self.assertTrue(self.model.training)
+        self.assertEqual([row["id"] for row in report["samples"]], ["a", "c"])
+        self.assertEqual(report["skipped"][0]["signal"], "SIGBUS")
+        self.assertEqual(report["policy"], "skip")
+        self.assertFalse(report["stopped"])
+        self.assertIsNone(report["stop_reason"])
+        self.assertEqual(report["validation_id"], "fixed-three")
+        self.assertEqual(report["mean_generated_rgb_mse"], 0.25)
+        self.assertEqual(len(seen), 6)
+        stored = json.loads((self.root / "validation/epoch_002/summary.json").read_text())
+        self.assertEqual(stored["skipped"][0]["returncode"], -7)
+
+    def test_fixed_draw_seed_and_parent_rng_are_epoch_independent(self):
+        sample = self._sample("a")
+        child = {
+            "status": "ok",
+            "id": "a",
+            "output": "outputs/a.mp4",
+            "frames": 121,
+            "fps": 24.0,
+            "generated_pixels_per_frame": 1,
+            "generated_rgb_mse": 0.25,
+            "generated_rgb_psnr": 6.0,
+            "max_observed_rgb_error": 0.0,
+        }
+        python_outer = random.getstate()
+        torch_outer = torch.random.get_rng_state()
+        self.addCleanup(random.setstate, python_outer)
+        self.addCleanup(torch.random.set_rng_state, torch_outer)
+        random.seed(1234)
+        torch.manual_seed(5678)
+        python_before = random.getstate()
+        torch_before = torch.random.get_rng_state().clone()
+        first, first_seen = self._run([sample], [child], epoch=2)
+        self.assertEqual(random.getstate(), python_before)
+        self.assertTrue(torch.equal(torch.random.get_rng_state(), torch_before))
+        second, second_seen = self._run([sample], [child], epoch=3)
+        self.assertEqual(first["samples"][0]["seed"], second["samples"][0]["seed"])
+        self.assertEqual(first_seen[0], (16, -1, 0))
+        self.assertEqual(second_seen[0], (16, -1, 0))
+        self.assertEqual(random.getstate(), python_before)
+        self.assertTrue(torch.equal(torch.random.get_rng_state(), torch_before))
+
+    def test_v2_architecture_and_inference_stats_are_persisted(self):
+        spec = {
+            "version": 4,
+            "base": {"backbone": "test"},
+            "hierarchical": _hierarchy(),
+            "compression": "v2",
+            "fusion": {"mode": "cafn"},
+        }
+        self.model.stage2_spec = spec
+        child = {
+            "status": "ok",
+            "id": "a",
+            "output": "outputs/a.mp4",
+            "frames": 121,
+            "fps": 24.0,
+            "generated_pixels_per_frame": 1,
+            "generated_rgb_mse": 0.25,
+            "generated_rgb_psnr": 6.0,
+            "max_observed_rgb_error": 0.0,
+        }
+        report, _ = self._run([self._sample("a")], [child])
+        self.assertEqual(report["stage2_spec"], spec)
+        self.assertEqual(report["samples"][0]["stage2_spec"], spec)
+        self.assertEqual(report["samples"][0]["inference_stats"], {"maximum_total_tokens": 123})
+        stored = json.loads((self.root / "validation/epoch_002/a.json").read_text())
+        self.assertEqual(stored["stage2_spec"]["version"], 4)
+
+    def test_all_timeouts_return_none_mean_and_clean_jobs(self):
+        samples = [self._sample(value) for value in ("a", "b")]
+        failures = [
+            _failure(value, "VAE decode exceeded 1 seconds", timed_out=True, returncode=-15) for value in ("a", "b")
+        ]
+        report, _ = self._run(
+            samples,
+            failures,
+            overfit_manifest="outputs/run/manifest.json",
+            render_timeout=1,
         )
-        source = torch.ones((121, 3, 768, 768))
-        seen = []
+        self.assertEqual(report["samples"], [])
+        self.assertEqual(len(report["skipped"]), 2)
+        self.assertIsNone(report["mean_generated_rgb_mse"])
+        self.assertFalse(any((self.root / ".render_jobs").iterdir()))
 
-        def read(_sample, config, *, epoch, repeat):
-            seen.append((config["active_count"], epoch, repeat))
-            return SimpleNamespace(metadata=metadata)
+    def test_stop_policy_writes_summary_then_raises(self):
+        sample = self._sample("a")
+        with self.assertRaises(RenderChildError):
+            self._run(
+                [sample],
+                _failure("a", "decoder error", returncode=1),
+                render_on_error="stop",
+            )
+        stored = json.loads((self.root / "validation/epoch_002/summary.json").read_text())
+        self.assertEqual(stored["policy"], "stop")
+        self.assertTrue(stored["stopped"])
+        self.assertEqual(stored["stop_reason"]["id"], "a")
+        self.assertEqual(stored["samples"], [])
+        self.assertEqual(stored["skipped"][0]["id"], "a")
 
-        def denoise(_model, _bank, *_args, **_kwargs):
-            generator = _args[-2]
-            seen.append(generator.initial_seed())
-            return torch.zeros((1, 128, 16, 24, 24))
+    def test_critical_failure_is_never_skipped(self):
+        sample = self._sample("a")
+        error = _failure("a", "CUDA out of memory", returncode=1, exception_type="OutOfMemoryError")
+        with self.assertRaises(RenderChildError):
+            self._run([sample], error, overfit_manifest="outputs/run/manifest.json")
+        stored = json.loads((self.root / "validation/epoch_002/summary.json").read_text())
+        self.assertEqual(stored["policy"], "skip")
+        self.assertTrue(stored["stopped"])
+        self.assertEqual(stored["stop_reason"]["exception_type"], "OutOfMemoryError")
+        self.assertEqual(stored["skipped"][0]["exception_type"], "OutOfMemoryError")
 
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            before = random.getstate()
+    def test_generic_parent_failure_skips_only_that_video(self):
+        samples = [self._sample(value) for value in ("a", "b")]
+        child = {
+            "status": "ok",
+            "id": "b",
+            "output": "outputs/b.mp4",
+            "frames": 121,
+            "fps": 24.0,
+            "generated_pixels_per_frame": 1,
+            "generated_rgb_mse": 0.25,
+            "generated_rgb_psnr": 6.0,
+            "max_observed_rgb_error": 0.0,
+        }
+        report, _ = self._run(
+            samples,
+            [child],
+            prepare_effect=[ValueError("bad cached example"), self.example],
+            overfit_manifest="outputs/run/manifest.json",
+        )
+        self.assertEqual([row["id"] for row in report["samples"]], ["b"])
+        self.assertEqual(report["skipped"][0]["id"], "a")
+        self.assertEqual(report["skipped"][0]["exception_type"], "ValueError")
+        self.assertFalse(report["stopped"])
+
+    def test_failure_classification(self):
+        bus = _failure("a", "bus", returncode=-7)
+        self.assertFalse(bus.critical)
+        self.assertEqual(bus.row["signal"], "SIGBUS")
+        timeout = _failure("a", "timeout", timed_out=True)
+        self.assertFalse(timeout.critical)
+        self.assertTrue(timeout.row["timed_out"])
+        terminated = _failure("a", "terminated", returncode=-15)
+        self.assertTrue(terminated.critical)
+        numeric = _failure("a", "non-finite RGB", exception_type="FloatingPointError")
+        self.assertTrue(numeric.critical)
+        self.assertFalse(_failure("a", "banana.mp4 could not be decoded").critical)
+        self.assertTrue(_failure("a", "NaN in output").critical)
+        self.assertTrue(_failure("a", "No space left on device").critical)
+
+    def test_child_signal_is_preserved_and_unreported_exit_stops(self):
+        for code in (-7, 1):
+            workspace = self.root / f"child_{code}"
+            workspace.mkdir()
+            process = SimpleNamespace(communicate=lambda **_kwargs: ("", "decoder"), returncode=code)
             with (
-                patch("training.render.read_draw", side_effect=read),
-                patch("training.render.prepare", return_value=example),
-                patch("training.render.denoise_joint", side_effect=denoise),
-                patch("training.render.read_video", return_value=(source, 24.0)),
-                patch("training.render.save_video") as save,
-                patch("training.render.project_path", side_effect=lambda value: root if value == "." else Path(value)),
+                patch("training.render.subprocess.Popen", return_value=process) as launch,
+                self.assertRaises(_ChildFailure) as raised,
             ):
-                one = render_validation(
-                    model,
-                    [sample],
-                    {"seed": 7, "sampling": {"active_count": 16}, "hierarchical": _hierarchy()},
-                    root,
-                    0,
-                )
-                two = render_validation(
-                    model,
-                    [sample],
-                    {"seed": 7, "sampling": {"active_count": 16}, "hierarchical": _hierarchy()},
-                    root,
-                    1,
-                )
-            self.assertEqual(random.getstate(), before)
-            self.assertTrue(model.training)
-            self.assertEqual(one["samples"][0]["seed"], two["samples"][0]["seed"])
-            self.assertEqual(one["mean_generated_rgb_mse"], 0.25)
-            self.assertEqual(seen[:2], [(16, -1, 0), one["samples"][0]["seed"]])
-            self.assertEqual(seen[2:], [(16, -1, 0), one["samples"][0]["seed"]])
-            self.assertEqual(save.call_count, 2)
-            self.assertEqual(json.loads((root / "validation/epoch_000/summary.json").read_text())["epoch"], 0)
+                _decode_in_child({"id": "a"}, workspace, 1)
+            self.assertEqual(raised.exception.row["returncode"], code)
+            self.assertEqual(raised.exception.critical, code > 0)
+            if code < 0:
+                self.assertEqual(raised.exception.row["signal"], "SIGBUS")
+            environment = launch.call_args.kwargs["env"]
+            self.assertEqual({environment[k] for k in ("TMP", "TEMP", "TMPDIR")}, {str(workspace / "tmp")})
+
+    def test_child_timeout_is_classified_after_process_cleanup(self):
+        workspace = self.root / "child"
+        workspace.mkdir()
+        process = SimpleNamespace(
+            communicate=lambda **_kwargs: (_ for _ in ()).throw(subprocess.TimeoutExpired("decoder", 1)),
+            returncode=-15,
+        )
+        with (
+            patch("training.render.subprocess.Popen", return_value=process),
+            patch("training.render._terminate_group") as terminate,
+            self.assertRaises(_ChildFailure) as raised,
+        ):
+            _decode_in_child({"id": "a"}, workspace, 1)
+        terminate.assert_called_once_with(process)
+        self.assertTrue(raised.exception.row["timed_out"])
+        self.assertFalse(raised.exception.critical)
+        self.assertTrue((workspace / "tmp").is_dir())
 
     def test_rejects_non_short_or_empty_validation(self):
-        model = _Model()
-        cfg = {"seed": 7, "hierarchical": _hierarchy()}
-        with tempfile.TemporaryDirectory() as temporary:
-            with self.assertRaisesRegex(ValueError, "Short"):
-                render_validation(model, [], cfg, Path(temporary), 0)
-            sample = SimpleNamespace(subset="longvideos", split="validation")
-            with self.assertRaisesRegex(ValueError, "Short"):
-                render_validation(model, [sample], cfg, Path(temporary), 0)
+        with self.assertRaisesRegex(ValueError, "Short"):
+            render_validation(self.model, [], self._config(), self.root, 0)
+        sample = SimpleNamespace(subset="longvideos", split="validation")
+        with self.assertRaisesRegex(ValueError, "Short"):
+            render_validation(self.model, [sample], self._config(), self.root, 0)
 
 
 def _hierarchy():

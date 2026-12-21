@@ -1,4 +1,4 @@
-"""Depth-independent Stage 2 temporal and mixed-noise sampling."""
+"""Original-video sampling with replayable V2 schedules and legacy plan support."""
 
 from __future__ import annotations
 
@@ -10,6 +10,8 @@ from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
+
+from hicod.schedule import TrainingScheduleConfig, sample_training_state
 
 _FP32_UNITS = 1 << 24
 MAX_LONG_STRIDE = 16
@@ -34,6 +36,16 @@ class Stage2Plan:
     stride: int
     seed: int
     epoch: int = 0
+    mode: str = "independent"
+    moving: tuple[bool, ...] = ()
+    insertion_interval: int = 0
+    waiting_step: int = 30
+    phase: str = "independent"
+    timeline_total: int = 0
+    timeline_ids: tuple[int, ...] = ()
+    timeline_first_depth: int = 0
+    timeline_depth: int = 0
+    timeline_step: int = 0
 
     def __post_init__(self) -> None:
         size = len(self.ids)
@@ -43,6 +55,8 @@ class Stage2Plan:
             raise ValueError("A Stage 2 plan must contain 16 valid Active latents")
         if len(self.sigmas) != size or len(self.new) != size:
             raise ValueError("Plan IDs, sigmas and old/new flags must align")
+        if self.moving and len(self.moving) != size:
+            raise ValueError("Moving flags must align with Active IDs")
         if self.ids != tuple(sorted(set(self.ids))) or self.ids[0] < 0 or self.ids[-1] >= self.total:
             raise ValueError("Active IDs must be unique, chronological and in range")
         if (
@@ -60,10 +74,20 @@ class Stage2Plan:
         if sum(self.new) * 2 != size or any(left == right for left, right in zip(self.new, self.new[1:])):
             raise ValueError("Old and new Active positions must alternate equally")
         if not 0 < self.q <= 1 or not math.isfinite(self.q):
-            raise ValueError("New-Active q must be finite and in (0, 1]")
+            raise ValueError("Plan q must be finite and in (0, 1]")
         for sigma, is_new in zip(self.sigmas, self.new, strict=True):
-            if not math.isfinite(sigma) or not 0 < sigma <= self.q or is_new != (sigma == self.q):
-                raise ValueError("New sigma must equal q and every old sigma must lie in (0, q)")
+            if not math.isfinite(sigma) or not 0 <= sigma <= 1:
+                raise ValueError("Every Active sigma must be finite and in [0, 1]")
+            if (
+                self.mode == "independent"
+                and not self.moving
+                and (not 0 < sigma <= self.q or is_new != (sigma == self.q))
+            ):
+                raise ValueError("Independent new sigma must equal q and every old sigma must lie in (0, q)")
+        if self.mode not in ("scheduled", "uniform", "independent"):
+            raise ValueError("Unknown Stage 2 schedule mode")
+        if self.moving and not any(self.moving):
+            raise ValueError("A Stage 2 plan must train at least one moving Active")
 
     @property
     def global_ids(self) -> tuple[int, ...]:
@@ -77,30 +101,44 @@ class Stage2Plan:
 
 @dataclass(frozen=True)
 class SamplerConfig:
-    """Strict settings for fixed-size, depth-independent Stage 2 sampling."""
+    """Strict settings for fixed-size Stage 2 sampling and legacy plan replay."""
 
     active_count: int
     short_per_long: float
-    insertion_probability: float
+    insertion_probability: float | None
+    schedule: TrainingScheduleConfig | None = None
 
     @classmethod
     def from_dict(cls, values: dict) -> SamplerConfig:
-        expected = {"active_count", "short_per_long", "insertion_probability"}
-        if type(values) is not dict or set(values) != expected:
+        required = {"active_count", "short_per_long"}
+        expected = required | {"insertion_probability", "schedule"}
+        if type(values) is not dict or not required.issubset(values) or not set(values).issubset(expected):
             keys = set(values) if isinstance(values, dict) else set()
             raise ValueError(
-                f"Stage 2 sampling keys mismatch; missing={sorted(expected - keys)}, extra={sorted(keys - expected)}"
+                f"Stage 2 sampling keys mismatch; missing={sorted(required - keys)}, extra={sorted(keys - expected)}"
             )
         active = values["active_count"]
         ratio = values["short_per_long"]
-        insertion = values["insertion_probability"]
+        insertion = values.get("insertion_probability")
         if type(active) is not int or active != 16:
             raise ValueError("Stage 2 active_count must be exactly 16")
         if type(ratio) not in (int, float) or not math.isfinite(ratio) or ratio < 0:
             raise ValueError("short_per_long must be finite and nonnegative")
-        if type(insertion) not in (int, float) or not math.isfinite(insertion) or not 0 <= insertion <= 1:
-            raise ValueError("insertion_probability must be in [0, 1]")
-        return cls(active, float(ratio), float(insertion))
+        raw_schedule = values.get("schedule")
+        if raw_schedule is not None and type(raw_schedule) is not dict:
+            raise ValueError("Stage 2 schedule must be a mapping or null")
+        if raw_schedule is None:
+            if (
+                insertion is None
+                or type(insertion) not in (int, float)
+                or not math.isfinite(insertion)
+                or not 0 <= insertion <= 1
+            ):
+                raise ValueError("Legacy insertion_probability must be in [0, 1]")
+        elif "insertion_probability" in values:
+            raise ValueError("V2 schedule and legacy insertion_probability are mutually exclusive")
+        schedule = TrainingScheduleConfig.from_dict(raw_schedule) if raw_schedule is not None else None
+        return cls(active, float(ratio), None if insertion is None else float(insertion), schedule)
 
 
 def epoch_counts(n_long: int, n_short: int, cfg: SamplerConfig) -> tuple[int, int]:
@@ -113,6 +151,8 @@ def epoch_counts(n_long: int, n_short: int, cfg: SamplerConfig) -> tuple[int, in
 
 
 def _noise(rng: random.Random, cfg: SamplerConfig) -> tuple[tuple[float, ...], tuple[bool, ...], float]:
+    if cfg.insertion_probability is None:
+        raise ValueError("Legacy noise sampling requires insertion_probability")
     parity = rng.randrange(2)
     new = tuple(index % 2 == parity for index in range(cfg.active_count))
     q_units = _FP32_UNITS if rng.random() < cfg.insertion_probability else rng.randrange(2, _FP32_UNITS)
@@ -143,7 +183,7 @@ def plan_sample(
     seed: int,
     epoch: int,
 ) -> Stage2Plan:
-    """Plan one original without consulting the hierarchical inference schedule."""
+    """Sample source stride and start, then draw an aligned mixed-noise state."""
     if type(sample_key) is not str or not sample_key or source not in ("short", "long"):
         raise ValueError("Invalid Stage 2 sample descriptor")
     if type(total) is not int or type(seed) is not int or type(epoch) is not int or epoch < -1:
@@ -164,8 +204,32 @@ def plan_sample(
         max_start = total - 1 - (cfg.active_count - 1) * stride
     start = rng.randrange(max_start + 1)
     ids = tuple(start + stride * index for index in range(cfg.active_count))
-    sigmas, new, q = _noise(rng, cfg)
-    return Stage2Plan(sample_key, source, total, ids, sigmas, new, q, stride, plan_seed, epoch)
+    if cfg.schedule is None:
+        sigmas, new, q = _noise(rng, cfg)
+        return Stage2Plan(sample_key, source, total, ids, sigmas, new, q, stride, plan_seed, epoch)
+    state = sample_training_state(rng, ids, cfg.schedule, memory_phase=source == "long")
+    return Stage2Plan(
+        sample_key,
+        source,
+        total,
+        ids,
+        state.sigmas,
+        state.new,
+        state.q,
+        stride,
+        plan_seed,
+        epoch,
+        state.mode,
+        state.moving,
+        state.insertion_interval,
+        state.waiting_step,
+        state.phase,
+        state.timeline_total,
+        state.timeline_ids,
+        state.timeline_first_depth,
+        state.timeline_depth,
+        state.timeline_step,
+    )
 
 
 def _population(
@@ -248,20 +312,35 @@ def simulate(cfg: SamplerConfig, count: int, *, seed: int) -> dict:
         )
         for index in range(count)
     )
-    return {
+    report = {
         "count": count,
         "sources": dict(Counter(plan.source for plan in plans)),
         "strides": dict(Counter(plan.stride for plan in plans)),
         "starts": dict(Counter(plan.ids[0] for plan in plans)),
         "q_one": sum(plan.q == 1 for plan in plans),
         "parities": dict(Counter(plan.new[0] for plan in plans)),
-        "min_old_sigma": min(
-            sigma for plan in plans for sigma, is_new in zip(plan.sigmas, plan.new, strict=True) if not is_new
-        ),
-        "max_old_ratio": max(
-            sigma / plan.q for plan in plans for sigma, is_new in zip(plan.sigmas, plan.new, strict=True) if not is_new
-        ),
+        "modes": dict(Counter(plan.mode for plan in plans)),
+        "phases": dict(Counter(plan.phase for plan in plans)),
+        "moving_fraction": sum(sum(plan.moving) for plan in plans) / (16 * len(plans)) if cfg.schedule else 1.0,
     }
+    if cfg.schedule is None:
+        report.update(
+            min_old_sigma=min(
+                sigma for plan in plans for sigma, is_new in zip(plan.sigmas, plan.new, strict=True) if not is_new
+            ),
+            max_old_ratio=max(
+                sigma / plan.q
+                for plan in plans
+                for sigma, is_new in zip(plan.sigmas, plan.new, strict=True)
+                if not is_new
+            ),
+        )
+    else:
+        report.update(
+            insertion_intervals=dict(Counter(plan.insertion_interval for plan in plans)),
+            waiting_steps=dict(Counter(plan.waiting_step for plan in plans)),
+        )
+    return report
 
 
 @dataclass(frozen=True)

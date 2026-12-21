@@ -15,7 +15,7 @@ from pathlib import Path
 import torch
 from safetensors import safe_open
 
-from hicod.utility import install_utilities
+from hicod.fusion import install_fusion
 from models.lora import MixedVideoLoRA, read_adapter_lora
 from models.ltx import LTXVideo, project_path, stage2_metadata
 from training.stage1.active import _frame_count, inspect_contents, timestamp
@@ -38,7 +38,6 @@ from training.stage2.sampling import (
     epoch_plans,
     simulate,
 )
-from training.stage2.signals import capture_utility_signals
 from training.stage2.validation import (
     SCORE_WEIGHTS,
     cases_for,
@@ -49,8 +48,16 @@ from training.stage2.validation import (
     validation_spec,
 )
 from training.trainer import accumulated_step, resume, save_checkpoint
+from training.validation import validate_checkpoint
 
-DEFAULT_STAGE1_ADAPTER = "outputs/stage1/best.safetensors"
+DEFAULT_STAGE1_ADAPTER = "outputs/v2/stage1/best.safetensors"
+
+
+def _sampler(cfg: dict) -> SamplerConfig:
+    """Memory-only training has no learnable path on Memory-free Short draws."""
+    sampler = SamplerConfig.from_dict(cfg["sampling"])
+    train_lora = cfg.get("training", {}).get("train_lora", True)
+    return replace(sampler, short_per_long=0.0) if not train_lora else sampler
 
 
 def _adapter(cfg: dict, *, verify: bool) -> None:
@@ -64,10 +71,10 @@ def _adapter(cfg: dict, *, verify: bool) -> None:
             raise ValueError("Stage 1/2 initialization requires HiCoD LoRA metadata")
         spec = stage2_metadata(metadata)
         if cfg["resume"]:
-            if not spec or spec["version"] != 3:
-                raise ValueError("Only Stage 2 v3 checkpoints can resume joint Utility training")
-            if any(spec[key] != cfg[key] for key in ("utility", "hierarchical")):
-                raise ValueError("Stage 2 Utility or inference schedule differs from checkpoint")
+            if not spec or spec["version"] != 4:
+                raise ValueError("Only Stage 2 V2 checkpoints can resume fusion training")
+            if any(spec[key] != cfg[key] for key in ("fusion", "hierarchical", "compression")):
+                raise ValueError("Stage 2 fusion, compression or inference schedule differs from checkpoint")
             if not verify and not project_path(path).with_suffix(".pt").is_file():
                 raise ValueError("Training resume also requires the matching .pt state")
         elif spec:
@@ -101,23 +108,29 @@ def _model(cfg: dict, *, validation: bool, random_init: bool):
     base = net.get_base_model()
     base.set_gradient_checkpointing(cfg["gradient_checkpointing"] and not validation)
     if not cfg["resume"]:
-        if cfg["utility"]["enabled"]:
-            install_utilities(base, cfg["utility"])
+        install_fusion(base, cfg["fusion"])
         model.stage2_spec = {
-            "version": 3,
+            "version": 4,
             "base": model.base_identity,
             "hierarchical": cfg["hierarchical"],
-            "utility": cfg["utility"],
+            "compression": cfg["compression"],
+            "fusion": cfg["fusion"],
         }
-    groups: dict[str, list] = {"lora": []}
-    if cfg["utility"]["enabled"]:
-        groups["utility"] = []
+    fusion_parameters = list(base.hicod_fusion.parameters())
+    fusion_ids = {id(parameter) for parameter in fusion_parameters}
+    if not cfg["training"]["train_lora"]:
+        for parameter in model.parameters():
+            if id(parameter) not in fusion_ids:
+                parameter.requires_grad_(False)
+    groups: dict[str, list] = {"fusion": []}
+    if cfg["training"]["train_lora"]:
+        groups["lora"] = []
     names: dict[str, list[str]] = {key: [] for key in groups}
     seen = set()
     for name, parameter in model.named_parameters(remove_duplicate=False):
         if not parameter.requires_grad:
             continue
-        group = "utility" if ".hicod_utilities." in name else "lora" if ".lora_" in name else None
+        group = "fusion" if id(parameter) in fusion_ids else "lora" if ".lora_" in name else None
         if group not in groups or id(parameter) in seen:
             raise RuntimeError(f"Unexpected or repeated trainable parameter: {name}")
         groups[group].append(parameter)
@@ -143,7 +156,8 @@ def _model(cfg: dict, *, validation: bool, random_init: bool):
             }
             for key, params in groups.items()
         },
-        utility=cfg["utility"],
+        fusion=cfg["fusion"],
+        train_lora=cfg["training"]["train_lora"],
         validation=validation,
     )
     return model, groups, empty_prompt
@@ -161,12 +175,11 @@ def _group(model, groups, cfg, draws, empty_prompt, optimizer, *, profile):
     start = timestamp(device, profile)
     rows = []
     grad_norms = {}
-    utility = groups.get("utility", [])
-    # A Short-only first group initializes Adam state for LoRA but has no
-    # Utility gradient. Capture the first *Utility* update when a Long group
-    # eventually supplies valid Observation Memory.
-    first_update = optimizer is not None and utility and not any(parameter in optimizer.state for parameter in utility)
-    before = torch.cat([p.detach().flatten() for p in utility]) if first_update else None
+    fusion = groups["fusion"]
+    # Short draws intentionally have no Memory, so capture the first actual
+    # fusion update rather than treating a Short-only optimizer step as one.
+    first_update = optimizer is not None and not any(parameter in optimizer.state for parameter in fusion)
+    before = torch.cat([p.detach().flatten() for p in fusion]) if first_update else None
 
     def load(draw):
         sample, plan = draw
@@ -179,25 +192,11 @@ def _group(model, groups, cfg, draws, empty_prompt, optimizer, *, profile):
     def losses():
         for decoded in prefetch(draws, load, cfg["cpu_prefetch"]):
             example = prepare(model, decoded, cfg, empty_prompt, profile=profile)
-            memory = example.window.memory
-            mode = "joint" if cfg["utility"]["enabled"] and memory and memory.token_count else "off"
-            example.info["utility_mode"] = mode
-            observe = capture_utility_signals(len(draws)) if profile and mode == "joint" else nullcontext()
-            with observe as capture:
-                loss, velocity = predict_loss(model, example, cfg, profile=profile, utility_mode=mode)
-                tick = timestamp(device, profile)
-                yield loss
+            loss, velocity = predict_loss(model, example, cfg, profile=profile)
+            tick = timestamp(device, profile)
+            yield loss
             if profile:
                 example.info["backward_s"] = timestamp(device, profile) - tick
-                if capture is not None:
-                    example.info["utility_signals"] = capture.result()
-                    signals = example.info["utility_signals"]
-                    example.info["losses"]["utility_target_mse"] = signals["prediction_mse"]
-                    if cfg.get("overfit_manifest") and (
-                        not signals["supervision_abs_target"]["count"]
-                        or signals["supervision_abs_target"]["count"] != example.info["losses"]["valid_groups"]
-                    ):
-                        raise RuntimeError("Missing supervision for a valid Utility group")
             rows.append(example.info)
             del example, decoded, loss, velocity
         if profile:
@@ -209,12 +208,10 @@ def _group(model, groups, cfg, draws, empty_prompt, optimizer, *, profile):
     with update_metrics(optimizer, model, profile and bool(cfg.get("overfit_manifest"))) as metrics:
         loss, norm, _ = accumulated_step(params, optimizer, losses(), len(draws), cfg["max_grad_norm"])
     update = {}
-    # Adam creates state lazily only for parameters that received a gradient.
-    # Do not label a Short-only no-op as the first Utility update.
-    if before is not None and any(parameter in optimizer.state for parameter in utility):
-        after = torch.cat([p.detach().flatten() for p in utility])
+    if before is not None and any(parameter in optimizer.state for parameter in fusion):
+        after = torch.cat([p.detach().flatten() for p in fusion])
         delta = after - before
-        update["utility_first_update"] = {
+        update["fusion_first_update"] = {
             "before_norm": before.norm().item(),
             "after_norm": after.norm().item(),
             "delta_norm": delta.norm().item(),
@@ -244,11 +241,14 @@ def _signature(cfg, report):
         "save_every_samples",
         "log_every",
         "cpu_prefetch",
+        "render_on_error",
+        "render_timeout",
+        "validation",  # Matched ON/OFF diagnostics do not change FM or the checkpoint score.
     }
     settings = {key: value for key, value in cfg.items() if key not in mutable}
     return {
         "stage": "stage2",
-        "version": 3,
+        "version": 4,
         "max_long_stride": MAX_LONG_STRIDE,
         "score_weights": {"short": 1.0, "long": 0.0} if cfg.get("overfit_manifest") else dict(SCORE_WEIGHTS),
         "index": report["fingerprint"],
@@ -327,7 +327,7 @@ def _check_stage1_validation_members(
 def _train(model, groups, cfg, training_index, held_out, report, empty_prompt, output: Path):
     overfit = bool(cfg.get("overfit_manifest"))
     accum = cfg["gradient_accumulation_steps"] * cfg.get("batch_size", 1)
-    sampler = SamplerConfig.from_dict(cfg["sampling"])
+    sampler = _sampler(cfg)
     sources = [key[2] for key in training_index]
     long_count, short_count = epoch_counts(sources.count("long"), sources.count("short"), sampler)
     per_epoch = long_count + short_count
@@ -349,7 +349,7 @@ def _train(model, groups, cfg, training_index, held_out, report, empty_prompt, o
             {
                 "name": key,
                 "params": params,
-                "lr": cfg["learning_rate" if key == "lora" else "utility_learning_rate"],
+                "lr": cfg["learning_rate" if key == "lora" else "fusion_learning_rate"],
             }
             for key, params in groups.items()
         ],
@@ -377,7 +377,8 @@ def _train(model, groups, cfg, training_index, held_out, report, empty_prompt, o
         scheduler.load_state_dict(state["scheduler"])
         random.setstate(state["python_rng"])
         if (
-            not 0 <= state["epoch"] < cfg["epochs"]
+            not 0 <= state["epoch"] <= cfg["epochs"]
+            or (state["epoch"] == cfg["epochs"] and (state["next_sample"] or "validation_id" not in state))
             or not 0 <= state["next_sample"] < per_epoch
             or state["next_sample"] % accum
             or step != state["epoch"] * updates + state["next_sample"] // accum
@@ -400,6 +401,8 @@ def _train(model, groups, cfg, training_index, held_out, report, empty_prompt, o
         log,
         event="setup",
         resumed_step=step,
+        pending_validation=state.get("pending_validation", False),
+        pending_render=state.get("pending_render", False),
         config=cfg,
         fingerprint=report["fingerprint"],
         samples_per_epoch=per_epoch,
@@ -414,43 +417,56 @@ def _train(model, groups, cfg, training_index, held_out, report, empty_prompt, o
         checkpoint_every_samples=cfg["save_every_samples"],
     )
 
-    def save_canonical(name: str, *, best: bool) -> None:
+    def finish_validation() -> None:
+        validate_checkpoint(
+            model,
+            held_out,
+            cfg,
+            output,
+            state,
+            step,
+            evaluate=evaluate,
+            record=_record,
+            publish=_publish_checkpoint_alias,
+            score=_validation_value,
+        )
+
+    def save_canonical(name: str, *, validation_due: bool) -> None:
         started = timestamp(model.device, True)
         state.update(scheduler=scheduler.state_dict(), scaler=None, python_rng=random.getstate())
         path = output / f"{name}.safetensors"
-        save_checkpoint(path, model, optimizer, step, model.device, signature, stage_state=state)
+        if validation_due:
+            state["pending_validation"] = True
+        token = save_checkpoint(path, model, optimizer, step, model.device, signature, stage_state=state)
         latest = output / "last.safetensors"
         if path != latest:
             _publish_checkpoint_alias(path, latest)
-        if best:
-            _publish_checkpoint_alias(latest, output / "best.safetensors")
+        if not state["next_sample"] and name.startswith("sample_"):
+            _publish_checkpoint_alias(path, output / f"epoch_{state['epoch']:03d}.safetensors")
         _record(
             log,
             event="checkpoint",
             checkpoint_s=timestamp(model.device, True) - started,
             epoch_s=timestamp(model.device, True) - epoch_started if not state["next_sample"] and full_epoch else None,
-            path=(Path(cfg.get("output_dir", "outputs/stage2")) / path.name).as_posix(),
+            path=(Path(cfg.get("output_dir", "outputs/v2/stage2")) / path.name).as_posix(),
             step=step,
             epoch=state["epoch"],
             next_sample=state["next_sample"],
             completed_samples=state["completed_samples"],
             latest="last.safetensors",
-            best=best,
+            pending_validation=validation_due,
+            run_id=token,
         )
+        if validation_due:
+            state["validation_id"] = token
+            finish_validation()
 
-    def validate_epoch(epoch: int, *, baseline: bool = False) -> tuple[dict, float]:
-        tick = timestamp(model.device, True)
-        metrics = evaluate(model, held_out, cfg)
-        seconds = timestamp(model.device, True) - tick
-        if cfg.get("render_validation"):
-            from training.render import render_validation
-
-            rendered = render_validation(model, held_out, cfg, output, epoch)
-            _record(log, event="render", baseline=baseline, **rendered)
-        return metrics, seconds
+    if "validation_id" in state:
+        finish_validation()
 
     if overfit and not cfg["resume"]:
-        baseline, baseline_s = validate_epoch(0, baseline=True)
+        tick = timestamp(model.device, True)
+        baseline = evaluate(model, held_out, cfg)
         state["baseline_validation"] = baseline
         _record(
             log,
@@ -459,9 +475,13 @@ def _train(model, groups, cfg, training_index, held_out, report, empty_prompt, o
             epoch=0,
             completed_samples=0,
             baseline=True,
-            validation_s=baseline_s,
+            validation_s=timestamp(model.device, True) - tick,
             **baseline,
         )
+        if cfg.get("render_validation"):
+            from training.render import render_validation
+
+            _record(log, event="render", baseline=True, **render_validation(model, held_out, cfg, output, 0))
 
     for epoch in range(state["epoch"], cfg["epochs"]):
         epoch_started = timestamp(model.device, True)
@@ -481,11 +501,11 @@ def _train(model, groups, cfg, training_index, held_out, report, empty_prompt, o
             applied_lr = [group["lr"] for group in optimizer.param_groups]
             result = _group(model, groups, cfg, group, empty_prompt, optimizer, profile=profile)
             if overfit:
-                if not result["group_grad_norms"].get("lora", 0):
+                if cfg["training"]["train_lora"] and not result["group_grad_norms"].get("lora", 0):
                     raise RuntimeError("Missing Stage 2 LoRA gradient during the overfit experiment")
-                has_signal = any(row.get("losses", {}).get("valid_groups", 0) for row in result["samples"])
-                if has_signal and not result["group_grad_norms"].get("utility", 0):
-                    raise RuntimeError("Missing Utility gradient for a Memory-bearing overfit group")
+                has_memory = any(row.get("memory_tokens", 0) for row in result["samples"])
+                if has_memory and not result["group_grad_norms"].get("fusion", 0):
+                    raise RuntimeError("Missing fusion gradient for a Memory-bearing overfit group")
             scheduler.step()
             state.update(
                 epoch=epoch + int(end == per_epoch),
@@ -505,39 +525,19 @@ def _train(model, groups, cfg, training_index, held_out, report, empty_prompt, o
                     **result,
                 )
             epoch_end = end == per_epoch
-            improved = False
             validation_due = epoch_end and (
                 state["epoch"] % cfg.get("validate_every_epochs", 1) == 0 or state["epoch"] == cfg["epochs"]
             )
             if validation_due:
                 optimizer.zero_grad(set_to_none=True)
-                metrics, validation_s = validate_epoch(state["epoch"])
-                value = _validation_value(metrics)
-                state["history"].append([state["completed_samples"], value])
-                improved = state["best"] is None or value < state["best"]
-                if improved:
-                    state["best"] = value
-                _record(
-                    log,
-                    event="validation",
-                    step=step,
-                    epoch=state["epoch"],
-                    completed_samples=state["completed_samples"],
-                    best_score=state["best"],
-                    history=state["history"],
-                    validation_s=validation_s,
-                    **metrics,
-                )
             periodic = _checkpoint_due(previous_samples, state["completed_samples"], cfg["save_every_samples"])
             if periodic or epoch_end:
                 name = (
-                    f"epoch_{state['epoch']:03d}"
-                    if overfit and epoch_end
-                    else f"sample_{state['completed_samples']:09d}"
-                    if periodic
-                    else "last"
+                    f"sample_{state['completed_samples']:09d}"
+                    if periodic and not (epoch_end and cfg.get("overfit_manifest"))
+                    else f"epoch_{state['epoch']:03d}"
                 )
-                save_canonical(name, best=improved)
+                save_canonical(name, validation_due=validation_due)
 
 
 def _distributed_launch() -> bool:
@@ -578,7 +578,7 @@ def run(
     choices = sum((bool(cfg["stage1_adapter"]), bool(cfg["resume"]), allow_random_init))
     if choices > 1 or (not check_data and simulate_count is None and choices != 1):
         raise ValueError("Choose exactly one --stage1-adapter or --resume (verification can use --allow-random-init)")
-    sampler = SamplerConfig.from_dict(cfg["sampling"])
+    sampler = _sampler(cfg)
     if simulate_count is not None:
         _record(
             None,
@@ -648,7 +648,13 @@ def run(
         raise ValueError("Stage 2 training requires at least one valid Long original")
     probes = []
     if dry_run:
-        pool = training if selected else _subset(training, "train", 1, cfg["seed"])
+        if not cfg["training"]["train_lora"]:
+            candidates = [sample for sample in training if sample.subset == "longvideos"]
+            if not candidates:
+                raise ValueError("Memory-only dry run requires at least one Long sample")
+        else:
+            candidates = training
+        pool = candidates if selected else _subset(candidates, "train", 1, cfg["seed"])
         probes = [(sample, plan) for sample in pool for plan in cases_for(sample, cfg)]
     validation_specification = validation_spec(cfg, held_out, partial=allow_partial) if validate else None
     output = project_path(cfg["output_dir"])
@@ -675,15 +681,11 @@ def run(
             for draw in probes:
                 try:
                     result = _group(model, groups, cfg, [draw], empty_prompt, None, profile=True)
-                    if not result["group_grad_norms"]["lora"]:
+                    if cfg["training"]["train_lora"] and not result["group_grad_norms"].get("lora", 0):
                         raise RuntimeError("Missing Stage 2 LoRA gradient")
-                    signal = (
-                        cfg["utility"]["loss_weight"] != 0
-                        and cfg["utility"]["target_scale"] != 0
-                        and any(row.get("losses", {}).get("valid_groups", 0) > 0 for row in result["samples"])
-                    )
-                    if signal and not result["group_grad_norms"].get("utility", 0):
-                        raise RuntimeError("Missing Stage 2 Utility gradient")
+                    has_memory = any(row.get("memory_tokens", 0) for row in result["samples"])
+                    if has_memory and not result["group_grad_norms"].get("fusion", 0):
+                        raise RuntimeError("Missing Stage 2 fusion gradient")
                 finally:
                     model.zero_grad(set_to_none=True)
                 _record(

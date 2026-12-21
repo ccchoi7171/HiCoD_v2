@@ -32,7 +32,7 @@ def _plan_values(plan: Stage2Plan, valid: int) -> tuple[tuple[int, ...], tuple[f
         or ids != tuple(sorted(set(ids)))
         or any(not 0 <= i < valid for i in ids)
         or len(sigmas) != len(ids)
-        or any(not 0 < value <= 1 for value in sigmas)
+        or any(not 0 <= value <= 1 for value in sigmas)
         or int(plan.total) != valid
     ):
         raise ValueError("Stage 2 plan does not match the sample's valid original timeline")
@@ -162,6 +162,18 @@ def read_draw(
         "new": tuple(plan.new),
         "q": float(plan.q),
         "stride": int(plan.stride),
+        "schedule_mode": getattr(plan, "mode", "independent"),
+        "schedule_phase": getattr(plan, "phase", None),
+        "insertion_interval": getattr(plan, "insertion_interval", None),
+        "waiting_step": getattr(plan, "waiting_step", None),
+        "moving": tuple(getattr(plan, "moving", ()) or (True,) * len(ids)),
+        "schedule_timeline": {
+            "total": getattr(plan, "timeline_total", 0),
+            "ids": tuple(getattr(plan, "timeline_ids", ())),
+            "first_depth": getattr(plan, "timeline_first_depth", 0),
+            "depth": getattr(plan, "timeline_depth", 0),
+            "step": getattr(plan, "timeline_step", 0),
+        },
         "memory_mode": memory_mode,
         "reference_count": sum(map(len, references.values())),
         "reference_ids": {str(owner): values for owner, values in references.items()},
@@ -231,6 +243,7 @@ def prepare(
             ids,
             model.device,
             references=decoded.references,
+            compression=cfg["compression"],
         )
         if tuple(memory.reference_map) != ids or set(memory.frame_indices) - set(decoded.requested_ids):
             raise ValueError("Packed Memory does not match the decoded request")

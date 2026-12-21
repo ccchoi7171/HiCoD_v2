@@ -16,12 +16,14 @@ from training.stage1.index import Sample, build_index
 
 COUNTS = {"121f": 75, "longvideos": 25}
 VALIDATION_COUNT = 3
-DEFAULT = "outputs/overfit75_25"
+# V2 preparation must never target the historical V1 memorization artifacts.
+# An explicit --experiment can still be used to inspect/resume a legacy run.
+DEFAULT = "outputs/v2_overfit75_25"
 
 
 def _experiment(value: str) -> Path:
     path = project_path(value)
-    if path.parent != project_path("outputs") or path.name in {"stage1", "stage2", "checkpoints"}:
+    if path.parent != project_path("outputs") or path.name in {"stage1", "stage2", "checkpoints", "v2"}:
         raise ValueError("Use a separate experiment directory directly under outputs/")
     return path
 
@@ -69,6 +71,8 @@ def _config(stage: str, root: str, manifest: str) -> dict:
         output_dir=f"{root}/{stage}",
         overfit_manifest=manifest,
         render_validation=True,
+        render_on_error="skip",
+        render_timeout=600,
         epochs=10,
         log_every=1,
         validation_limit=VALIDATION_COUNT,

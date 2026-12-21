@@ -242,11 +242,15 @@ def select_memory(
     return {i: tuple(frames) for i, frames in refs.items()}
 
 
-def spatial_kernel(distance: int) -> int:
-    """Return the next power of two strictly above the latent-frame distance."""
+def spatial_kernel(distance: int, compression: str = "v1") -> int:
+    """Return the explicitly selected spatial compression kernel."""
     if type(distance) is not int or distance < 1:
         raise ValueError("Memory distance must be a positive integer")
-    return 1 << distance.bit_length()
+    if compression == "v1":
+        return 1 << distance.bit_length()
+    if compression == "v2":
+        return 1 << ((distance - 1) // 3)
+    raise ValueError("Memory compression must be v1 or v2")
 
 
 def compress_spatial(frames: Tensor, kernel: int) -> Tensor:
@@ -280,6 +284,7 @@ class MemoryInput:
     reference_map: dict[int, tuple[TokenRange, ...]]
     distances: tuple[int, ...]
     kernel_sizes: tuple[int, ...]
+    compression: str = "v1"
 
     @property
     def token_count(self) -> int:
@@ -294,7 +299,9 @@ def _group_bounds(bank: ObservationMemoryBank, ids: list[int], kernel: int) -> T
     """Expand the official patch grid to absolute, clipped [T,3,HW,2] bounds."""
     c, _, h, w = bank.latent.shape
     shape = VideoLatentShape(1, c, len(ids), h, w)
-    grid = VideoLatentPatchifier(kernel).get_patch_grid_bounds(shape, device=torch.device("cpu"))
+    # Saturate geometry when both spatial axes already pool to one cell.
+    # Very distant references can otherwise exceed the integer grid type.
+    grid = VideoLatentPatchifier(min(kernel, max(h, w))).get_patch_grid_bounds(shape, device=torch.device("cpu"))
     bounds = grid.view(3, len(ids), -1, 2).transpose(0, 1)
     times = torch.tensor(ids, dtype=torch.long, device="cpu")
     bounds[:, 0] = torch.stack((times, times + 1), dim=-1)[:, None]
@@ -314,6 +321,7 @@ def build_observation_memory(
     clip_radius: int | None = None,
     sparse: bool = False,
     references: dict[int, tuple[int, ...]] | None = None,
+    compression: str = "v1",
 ) -> MemoryInput:
     """Compress on the bank device, then transfer only packed data to the target.
 
@@ -355,7 +363,7 @@ def build_observation_memory(
     distance = {j: abs(j - i) for i, frames in refs.items() for j in frames}
     indices = tuple(sorted(distance))
     distances = tuple(distance[j] for j in indices)
-    kernels = tuple(map(spatial_kernel, distances))
+    kernels = tuple(spatial_kernel(value, compression) for value in distances)
     groups: dict[int, list[int]] = defaultdict(list)
     for j, k in zip(indices, kernels, strict=True):
         groups[k].append(j)
@@ -386,4 +394,4 @@ def build_observation_memory(
     else:
         sequence = latent.new_empty((1, 0, latent.shape[0]), device=device)
         positions = torch.empty((1, 3, 0, 2), dtype=torch.float32, device=device)
-    return MemoryInput(sequence, positions, indices, ranges, reference_map, distances, kernels)
+    return MemoryInput(sequence, positions, indices, ranges, reference_map, distances, kernels, compression)

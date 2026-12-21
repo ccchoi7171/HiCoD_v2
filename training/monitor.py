@@ -173,8 +173,63 @@ def _checkpoint_total(samples_per_epoch: int, epochs: int, effective_batch: int,
     return total
 
 
+def _resume_records(records: list[dict]) -> tuple[list[dict], int]:
+    """Discard superseded progress after each checkpoint-backed resume boundary."""
+    current: list[dict] = []
+    superseded = 0
+    for row in records:
+        if row.get("event") != "setup" or not isinstance(row.get("resumed_step"), int) or row["resumed_step"] <= 0:
+            current.append(row)
+            continue
+        resumed_step = row["resumed_step"]
+        pending_validation = row.get("pending_validation") is True
+        pending_render = row.get("pending_render") is True
+        resume_checkpoint = next(
+            (
+                record
+                for record in reversed(current)
+                if record.get("event") == "checkpoint" and record.get("step") == resumed_step
+            ),
+            None,
+        )
+        resume_epoch = resume_checkpoint.get("epoch") if resume_checkpoint else None
+        kept = []
+        for record in current:
+            event = record.get("event")
+            step = record.get("step")
+            epoch = record.get("epoch")
+            if event == "setup":
+                continue
+            if event in ("error", "failed", "failure"):
+                continue
+            if event == "render" and (pending_validation or pending_render):
+                same_step = isinstance(step, int) and step == resumed_step
+                same_epoch = isinstance(epoch, int) and isinstance(resume_epoch, int) and epoch == resume_epoch
+                if same_step or same_epoch:
+                    continue
+            if isinstance(step, int):
+                if event == "validation" and step == resumed_step and pending_validation:
+                    continue
+                if step <= resumed_step:
+                    kept.append(record)
+                continue
+            if event == "sampling" and isinstance(epoch, int) and isinstance(resume_epoch, int):
+                if epoch < resume_epoch:
+                    kept.append(record)
+                continue
+            if event == "render" and isinstance(epoch, int) and isinstance(resume_epoch, int):
+                if epoch <= resume_epoch:
+                    kept.append(record)
+                continue
+            kept.append(record)
+        superseded += len(current) - len(kept)
+        current = [*kept, row]
+    return current, superseded
+
+
 def _stage_summary(experiment: Path, stage: str) -> dict:
-    records, invalid = _events(experiment / stage / "train.jsonl")
+    raw_records, invalid = _events(experiment / stage / "train.jsonl")
+    records, superseded = _resume_records(raw_records)
     setup = next((row for row in reversed(records) if row.get("event") == "setup"), None)
     trains = [row for row in records if row.get("event") == "train"]
     validations = [row for row in records if row.get("event") == "validation"]
@@ -212,6 +267,15 @@ def _stage_summary(experiment: Path, stage: str) -> dict:
         value for row in validations if (value := _number(row.get("validation_s", row.get("seconds")))) is not None
     ]
     render_seconds = [value for row in renders if (value := _number(row.get("seconds"))) is not None]
+    render_samples: list[dict] = []
+    render_skips: list[dict] = []
+    for row in renders:
+        if isinstance(row.get("samples"), list):
+            render_samples.extend(sample for sample in row["samples"] if isinstance(sample, dict))
+        if isinstance(row.get("skipped"), list):
+            render_skips.extend(skip for skip in row["skipped"] if isinstance(skip, dict))
+    inference_samples = [row for row in render_samples if isinstance(row.get("inference_stats"), dict)]
+    architecture_samples = [row for row in render_samples if isinstance(row.get("stage2_spec"), dict)]
     checkpoint_seconds = [
         value for row in checkpoints if (value := _number(row.get("checkpoint_s", row.get("seconds")))) is not None
     ]
@@ -284,7 +348,8 @@ def _stage_summary(experiment: Path, stage: str) -> dict:
     for key in ("post_update_allocated_gib", "optimizer_state_gib", "peak_allocated_gib", "peak_reserved_gib"):
         values = [value for row in trains if (value := _number(row.get(key))) is not None]
         peaks[key] = max(values) if values else None
-    gradients: dict[str, list[float]] = {"lora": [], "utility": []}
+    # Keep legacy Utility telemetry readable while exposing the V2 CAFN group.
+    gradients: dict[str, list[float]] = {"lora": [], "utility": [], "fusion": []}
     for row in trains:
         raw_groups = row.get("group_grad_norms")
         groups = raw_groups if isinstance(raw_groups, dict) else {}
@@ -292,15 +357,28 @@ def _stage_summary(experiment: Path, stage: str) -> dict:
             gradients["lora"].append(value)
         if (value := _number(groups.get("utility"))) is not None:
             gradients["utility"].append(value)
+        if (value := _number(groups.get("fusion"))) is not None:
+            gradients["fusion"].append(value)
     utility_rows = [sample for sample in samples if isinstance(sample.get("utility_signals"), dict)]
     first_utility_update = next(
         (row["utility_first_update"] for row in trains if isinstance(row.get("utility_first_update"), dict)), None
     )
+    fusion_rows = [sample for sample in samples if isinstance(sample.get("fusion_signals"), dict)]
+    first_fusion_update = next(
+        (row["fusion_first_update"] for row in trains if isinstance(row.get("fusion_first_update"), dict)), None
+    )
 
     final_checkpoint = any(int(row.get("completed_samples", 0)) >= total for row in checkpoints)
+    final_validation = any(
+        not row.get("baseline")
+        and (int(row.get("completed_samples", 0)) >= total or int(row.get("epoch", 0)) >= epochs)
+        for row in validations
+    )
+    final_render = not render_total or any(int(row.get("epoch", -1)) >= epochs for row in renders)
+    complete = completed >= total and total and final_checkpoint and final_validation and final_render
     if failures or nonfinite:
         status = "failed"
-    elif completed >= total and total and final_checkpoint:
+    elif complete:
         status = "completed"
     elif setup or trains:
         status = "running"
@@ -310,6 +388,8 @@ def _stage_summary(experiment: Path, stage: str) -> dict:
         "status": status,
         "log": (experiment / stage / "train.jsonl").relative_to(ROOT).as_posix(),
         "records": len(records),
+        "raw_records": len(raw_records),
+        "superseded_records": superseded,
         "invalid_or_partial_records": invalid,
         "stability": {"failures": failures, "nonfinite_records": nonfinite},
         "epochs": {"completed": completed_epochs, "total": epochs},
@@ -332,7 +412,18 @@ def _stage_summary(experiment: Path, stage: str) -> dict:
             "history": validation_values,
             "seconds": _stats(validation_seconds),
         },
-        "renders": {"count": len(renders), "expected": render_total, "seconds": _stats(render_seconds)},
+        "renders": {
+            "count": len(renders),
+            "expected": render_total,
+            "seconds": _stats(render_seconds),
+            "successful_samples": len(render_samples),
+            "skipped_samples": len(render_skips),
+            "latest_skipped": render_skips[-1] if render_skips else None,
+            "skipped": render_skips,
+            "inference_samples": len(inference_samples),
+            "latest_inference_stats": inference_samples[-1].get("inference_stats") if inference_samples else None,
+            "latest_stage2_spec": architecture_samples[-1].get("stage2_spec") if architecture_samples else None,
+        },
         "gradients": {
             key: {**_stats(values), "latest": values[-1] if values else None} for key, values in gradients.items()
         },
@@ -341,6 +432,12 @@ def _stage_summary(experiment: Path, stage: str) -> dict:
             "signal_samples": len(utility_rows),
             "latest_signals": utility_rows[-1].get("utility_signals") if utility_rows else None,
             "latest_losses": utility_rows[-1].get("losses") if utility_rows else None,
+        },
+        "fusion": {
+            "first_update": first_fusion_update,
+            "signal_samples": len(fusion_rows),
+            "latest_signals": fusion_rows[-1].get("fusion_signals") if fusion_rows else None,
+            "latest_losses": fusion_rows[-1].get("losses") if fusion_rows else None,
         },
         "optimizer_seconds": _stats(optimizer),
         "checkpoint_seconds": _stats(checkpoint_seconds),
@@ -358,6 +455,12 @@ def _stage_summary(experiment: Path, stage: str) -> dict:
             "estimated_epoch_seconds": epoch_estimate,
         },
         "latest_checkpoint": checkpoints[-1] if checkpoints else None,
+        "completion": {
+            "checkpoint": final_checkpoint,
+            "validation": final_validation,
+            "render": final_render,
+            "ready": bool(complete),
+        },
     }
 
 
@@ -536,7 +639,7 @@ def watch(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--experiment", default="outputs/overfit75_25")
+    parser.add_argument("--experiment", default="outputs/v2_overfit75_25")
     parser.add_argument("--watch", action="store_true")
     parser.add_argument("--pid", type=int)
     parser.add_argument("--gpu", type=int, default=0)

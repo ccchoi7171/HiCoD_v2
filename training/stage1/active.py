@@ -15,6 +15,7 @@ from torch import Tensor
 from hicod.denoising import training_pair
 from hicod.dit import JointInput, predict_joint
 from hicod.memory import ObservationMemoryBank
+from hicod.schedule import sample_training_state
 from models.ltx import LTXVideo
 from training.data import read_conditions
 from training.masking import sample_mask
@@ -30,7 +31,6 @@ from training.stage1.sampling import (
     sample_active,
     sample_draw_mask,
     sample_noise,
-    sample_sigmas,
 )
 
 
@@ -146,14 +146,40 @@ class Example:
     info: dict
 
     def pair(self, model: LTXVideo, cfg: dict, mode: str | None = None) -> tuple[JointInput, Tensor]:
-        name, levels = sample_sigmas(
-            random.Random(f"sigma/{self.seed}"),
+        settings = {key: value for key, value in cfg["schedule"].items() if key != "waiting_loss"}
+        state = sample_training_state(
+            random.Random(f"schedule/{self.seed}"),
             len(self.ids),
-            cfg["noise_probabilities"],
+            settings,
+            ids=self.ids,
             mode=mode,
         )
+        levels = torch.tensor(state.sigmas, dtype=torch.float32)
+        moving = torch.tensor(state.moving, dtype=torch.bool)
+        # A clean frame has no forward-flow target even when the diagnostic
+        # policy asks to score paused, positive-sigma frames.
+        loss_frames = moving.clone()
+        if cfg["schedule"]["waiting_loss"] == "include":
+            loss_frames |= ~moving & levels.gt(0)
+        loss_frames &= levels.gt(0)
+        if not loss_frames.any():
+            raise ValueError("Schedule state has no Active frame with a valid FM target")
         sigmas = levels.tolist()
-        self.info.update(mode=name, sigmas=sigmas, sigma_gap=max(sigmas) - min(sigmas))
+        self.info.update(
+            mode=state.mode,
+            sigmas=sigmas,
+            sigma_gap=max(sigmas) - min(sigmas),
+            moving=list(state.moving),
+            new=list(state.new),
+            q=state.q,
+            insertion_interval=state.insertion_interval,
+            waiting_step=state.waiting_step,
+            phase=state.phase,
+            loss_frames=loss_frames.tolist(),
+            moving_count=int(moving.sum()),
+            new_count=sum(state.new),
+            loss_frame_count=int(loss_frames.sum()),
+        )
         return training_pair(model, self.bank, self.gt, self.ids, levels, self.noise, active_only=True)
 
 
@@ -266,4 +292,4 @@ def prepare(
 def forward_loss(model: LTXVideo, example: Example, cfg: dict) -> Tensor:
     window, target = example.pair(model, cfg)
     prediction = predict_joint(model, window, *example.text, prompt_sigma=cfg["prompt_sigma"])
-    return joint_loss(window, prediction, target)
+    return joint_loss(window, prediction, target, torch.tensor(example.info["loss_frames"], device=model.device))

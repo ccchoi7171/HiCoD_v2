@@ -111,6 +111,7 @@ def stage2_metadata(metadata: dict[str, str]) -> dict | None:
         1: {"version", "base", "correction", "hierarchical", "loss"},
         2: {"version", "base", "hierarchical", "utility"},
         3: {"version", "base", "hierarchical", "utility"},
+        4: {"version", "base", "hierarchical", "compression", "fusion"},
     }.get(version)
     if expected is None or set(spec) != expected:
         raise ValueError("Invalid or unsupported HiCoD Stage 2 adapter")
@@ -126,12 +127,24 @@ def stage2_metadata(metadata: dict[str, str]) -> dict | None:
         raise ValueError("Invalid HiCoD Stage 2 base-model metadata")
     from inference.hierarchical import JointConfig
 
-    JointConfig(**spec["hierarchical"])
+    hierarchy = spec["hierarchical"]
+    if version == 4 and (
+        hierarchy.get("schedule_version") != "v2"
+        or hierarchy.get("memory_compression") != "v2"
+        or hierarchy.get("denoising_steps") != 30
+    ):
+        raise ValueError("HiCoD V2 checkpoints require the v2 30-step schedule and v2 Memory compression")
+    JointConfig(**hierarchy)
     if version == 1:
         from training.stage2.objective import validate_loss
 
         correction = spec["correction"]
-        if not isinstance(correction, dict) or set(correction) != {"enabled", "blocks", "rank", "gate_bias"}:
+        if not isinstance(correction, dict) or set(correction) != {
+            "enabled",
+            "blocks",
+            "rank",
+            "gate_bias",
+        }:
             raise ValueError("Invalid legacy Stage 2 correction metadata")
         blocks = correction["blocks"]
         if (
@@ -147,31 +160,48 @@ def stage2_metadata(metadata: dict[str, str]) -> dict | None:
         ):
             raise ValueError("Invalid legacy Stage 2 correction metadata")
         validate_loss(spec["loss"])
-    else:
+    elif version in (2, 3):
         from hicod.utility import validate_utility
 
         validate_utility(spec["utility"], legacy=version == 2)
+    else:
+        from hicod.fusion import validate_fusion
+
+        if spec["compression"] != "v2":
+            raise ValueError("HiCoD V2 checkpoints require the v2 Observation Memory compression policy")
+        validate_fusion(spec["fusion"])
     return spec
 
 
 def _restore_stage2(base: nn.Module, spec: dict, weights: dict[str, Tensor], trainable: bool) -> None:
     """Consume the versioned Stage 2 tensors, leaving only LoRA for the PEFT loader."""
-    name = "correction" if spec["version"] == 1 else "utility"
+    name = "correction" if spec["version"] == 1 else "utility" if spec["version"] in (2, 3) else "fusion"
     config = spec[name]
     prefix = name + "."
     state = {k.removeprefix(prefix): weights.pop(k) for k in list(weights) if k.startswith(prefix)}
-    if not config["enabled"]:
+    enabled = config.get("enabled", True)
+    if type(enabled) is not bool:
+        raise ValueError(f"Invalid Stage 2 {name} enabled setting")
+    if not enabled:
         if state:
             raise ValueError(f"Disabled {name} has unexpected weights")
+        if name == "fusion":
+            from hicod.fusion import install_fusion
+
+            install_fusion(base, config).requires_grad_(trainable)
         return
     if name == "correction":
         from hicod.correction import install_corrections
 
         modules = install_corrections(base, config)
-    else:
+    elif name == "utility":
         from hicod.utility import install_utilities
 
         modules = install_utilities(base, config)
+    else:
+        from hicod.fusion import install_fusion
+
+        modules = install_fusion(base, config)
     expected = modules.state_dict()
     if (
         not expected
@@ -384,7 +414,11 @@ class LTXVideo(nn.Module):
 
     @torch.no_grad()
     def decode_video(
-        self, latent: Tensor, *, generator: torch.Generator | None = None, tiling_config: TilingConfig | None = None
+        self,
+        latent: Tensor,
+        *,
+        generator: torch.Generator | None = None,
+        tiling_config: TilingConfig | None = None,
     ) -> Tensor:
         """Decode [B,C,T,h,w] to [B,3,F,H,W] in VAE units. Offload tiled output to CPU."""
         if self._decoder is None:
@@ -502,7 +536,10 @@ class LTXVideo(nn.Module):
                 "width": width,
                 "fps": fps,
             },
-            "conditions": {"video_prompt_embeds": context, "prompt_attention_mask": context_mask},
+            "conditions": {
+                "video_prompt_embeds": context,
+                "prompt_attention_mask": context_mask,
+            },
             condition.mask_dir: {"mask": observed.to(canvas.device)},
         }
         result = process_modality(video, batch, "video", timestep_sampler, None, self.scale_factors)
@@ -578,7 +615,11 @@ class LTXVideo(nn.Module):
         """Predict [B,N,C] velocity, optionally passing the loaded net and prepared video to a custom forward."""
         batch, count, _ = tokens.shape
         device = self._target.device
-        if positions.shape != (batch, 3, count, 2) or keyframes_mask.shape != (batch, count, 1):
+        if positions.shape != (batch, 3, count, 2) or keyframes_mask.shape != (
+            batch,
+            count,
+            1,
+        ):
             raise ValueError("Position bounds and keyframe flags must match the video tokens")
         if context.ndim != 3 or context.size(0) != batch:
             raise ValueError("Expected one text context per video")

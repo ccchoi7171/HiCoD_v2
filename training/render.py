@@ -1,11 +1,19 @@
-"""Fixed full-video reconstructions for the isolated memorization experiment."""
+"""Fixed full-video reconstructions isolated from the training process."""
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
+import os
 import random
+import re
+import signal
+import subprocess
+import sys
+import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import torch
@@ -15,8 +23,19 @@ from ltx_trainer.media_utils import read_video, save_video
 
 from inference.hierarchical import JointConfig, denoise_joint
 from models.ltx import LTXVideo, project_path
+from training.monitor import _atomic_json
 from training.stage1.active import prepare, read_draw
 from training.stage1.index import Sample
+
+
+class RenderChildError(RuntimeError):
+    """A decoder child failed and the selected policy requires training to stop."""
+
+
+@dataclass
+class _ChildFailure(Exception):
+    row: dict
+    critical: bool = False
 
 
 def _render_config(cfg: dict) -> dict:
@@ -40,6 +59,345 @@ def _pixel_mask(mask: torch.Tensor, scale: tuple[int, int], expected: tuple[int,
     return result
 
 
+def _failure(
+    identifier: str,
+    reason: str,
+    *,
+    returncode: int | None = None,
+    timed_out: bool = False,
+    exception_type: str | None = None,
+    stderr: str = "",
+) -> _ChildFailure:
+    signum = -returncode if returncode is not None and returncode < 0 else None
+    signal_name = None
+    if signum is not None:
+        try:
+            signal_name = signal.Signals(signum).name
+        except ValueError:
+            signal_name = f"SIG{signum}"
+    critical_signals = {signal.SIGINT, signal.SIGTERM, signal.SIGKILL}
+    message = (reason + "\n" + stderr).lower()
+    critical = (
+        (not timed_out and signum in critical_signals)
+        or exception_type
+        in {
+            "FloatingPointError",
+            "KeyboardInterrupt",
+            "SystemExit",
+            "OutOfMemoryError",
+            "MemoryError",
+            "NameError",
+            "ImportError",
+            "ModuleNotFoundError",
+            "AssertionError",
+            "PermissionError",
+            "AttributeError",
+            "TypeError",
+            "KeyError",
+            "ChildProtocolError",
+        }
+        or "no space left on device" in message
+        or "read-only file system" in message
+        or "out of memory" in message
+        or "non-finite" in message
+        or re.search(r"\bnan\b", message) is not None
+        or "cuda error" in message
+        or "hip error" in message
+        or "device-side assert" in message
+        or "illegal memory access" in message
+    )
+    return _ChildFailure(
+        {
+            "id": identifier,
+            "reason": reason,
+            "returncode": returncode,
+            "signal": signal_name,
+            "timed_out": timed_out,
+            "exception_type": exception_type,
+            "stderr_tail": stderr[-4000:] or None,
+        },
+        critical,
+    )
+
+
+def _terminate_group(process: subprocess.Popen, timeout: float = 5.0) -> None:
+    if process.poll() is not None:
+        return
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        process.wait()
+
+
+def _decode_in_child(job: dict, workspace: Path, timeout: int) -> dict:
+    """Decode one latent in a clean process and return its validated result."""
+    job_path = workspace / "job.pt"
+    result_path = workspace / "result.json"
+    torch.save(job, job_path)
+    env = os.environ.copy()
+    for name, keys in (
+        ("triton", ("TRITON_CACHE_DIR",)),
+        ("cuda", ("CUDA_CACHE_PATH",)),
+        ("xdg", ("XDG_CACHE_HOME",)),
+        ("tmp", ("TMPDIR", "TMP", "TEMP")),
+    ):
+        path = workspace / name
+        path.mkdir(parents=True, exist_ok=True)
+        env.update(dict.fromkeys(keys, str(path)))
+    command = [sys.executable, "-m", "training.render", "--decode-job", str(job_path)]
+    process = subprocess.Popen(
+        command,
+        cwd=project_path("."),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _terminate_group(process)
+        raise _failure(
+            job["id"],
+            f"VAE decode exceeded {timeout} seconds",
+            returncode=process.returncode,
+            timed_out=True,
+        )
+    except BaseException:
+        _terminate_group(process)
+        raise
+    if process.returncode:
+        payload = None
+        if result_path.is_file():
+            try:
+                payload = json.loads(result_path.read_text())
+            except (OSError, json.JSONDecodeError):
+                pass
+        payload = payload if isinstance(payload, dict) else {}
+        reason = str(payload.get("reason") or f"VAE child exited with {process.returncode}")
+        exception_type = payload.get("exception_type")
+        if process.returncode > 0 and not exception_type:
+            exception_type = "ChildProtocolError"
+        raise _failure(
+            job["id"],
+            reason,
+            returncode=process.returncode,
+            exception_type=exception_type,
+            stderr=stderr or stdout,
+        )
+    if not result_path.is_file():
+        raise _failure(
+            job["id"],
+            "VAE child exited without a result",
+            exception_type="ChildProtocolError",
+            returncode=process.returncode,
+            stderr=stderr,
+        )
+    result = json.loads(result_path.read_text())
+    if result.get("id") != job["id"] or result.get("status") != "ok":
+        raise _failure(
+            job["id"],
+            "VAE child returned an invalid result",
+            exception_type="ChildProtocolError",
+            returncode=process.returncode,
+        )
+    return result
+
+
+@torch.inference_mode()
+def _child_main(job_path: Path) -> int:
+    """Process entry point that owns VAE decoding, source RGB and MP4 writing."""
+    workspace = job_path.parent
+    result_path = workspace / "result.json"
+    try:
+        job = torch.load(job_path, map_location="cpu", weights_only=True)
+        model = LTXVideo(
+            job["base_config"],
+            device=torch.device(job["device"]),
+            precision=job["precision"],
+        ).eval()
+        generator = torch.Generator(device=model.device)
+        generator.set_state(job["generator_state"])
+        latent = job["latent"].to(model.device)
+        decoded = model.decode_video(latent, generator=generator)[0].float().cpu()
+        if not torch.isfinite(decoded).all():
+            raise FloatingPointError(f"{job['id']}: non-finite decoded RGB")
+        decoded.add_(1).div_(2).clamp_(0, 1)
+        source, source_fps = read_video(project_path(job["source"]), max_frames=121)
+        if source.shape != (121, 3, 768, 768) or decoded.shape != (3, 121, 768, 768):
+            raise ValueError(f"{job['id']}: expected source and decoded RGB at 121x768x768")
+        target = source.permute(1, 0, 2, 3)
+        mask = _pixel_mask(
+            job["generation_mask"],
+            tuple(job["spatial_scale"]),
+            tuple(decoded.shape[-2:]),
+        )
+        mse = (decoded[:, :, mask] - target[:, :, mask]).float().square().mean().item()
+        if not math.isfinite(mse):
+            raise FloatingPointError(f"{job['id']}: non-finite reconstruction")
+        x, y, right, bottom = job["bbox_pixel"]
+        decoded[:, :, y:bottom, x:right] = target[:, :, y:bottom, x:right]
+        observed_error = (decoded[:, :, y:bottom, x:right] - target[:, :, y:bottom, x:right]).abs().amax().item()
+        final_path = project_path(job["output"])
+        final_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary_output = workspace / "output.mp4"
+        save_video(decoded, temporary_output, fps=float(source_fps), video_format="CFHW")
+        if not temporary_output.is_file() or not temporary_output.stat().st_size:
+            raise OSError("MP4 writer did not produce a nonempty file")
+        temporary_output.replace(final_path)
+        result = {
+            "status": "ok",
+            "id": job["id"],
+            "output": final_path.relative_to(project_path(".")).as_posix(),
+            "frames": int(decoded.size(1)),
+            "fps": float(source_fps),
+            "generated_pixels_per_frame": int(mask.sum()),
+            "generated_rgb_mse": mse,
+            "generated_rgb_psnr": None if mse == 0 else -10.0 * math.log10(mse),
+            "max_observed_rgb_error": observed_error,
+        }
+        _atomic_json(result_path, result)
+        return 0
+    except Exception as error:  # noqa: BLE001 - serialize arbitrary child failures for the parent
+        result = {
+            "status": "error",
+            "id": str(locals().get("job", {}).get("id", "unknown")),
+            "reason": str(error) or type(error).__name__,
+            "exception_type": type(error).__name__,
+        }
+        try:
+            _atomic_json(result_path, result)
+        except OSError:
+            pass
+        return 1
+
+
+def _summary(
+    directory: Path,
+    cfg: dict,
+    epoch: int,
+    policy: str,
+    rows: list[dict],
+    skipped: list[dict],
+    started: float,
+    stop_error: _ChildFailure | None,
+    stage2_spec: dict | None,
+) -> dict:
+    report = {
+        "epoch": epoch,
+        **({"validation_id": cfg["_validation_id"]} if cfg.get("_validation_id") is not None else {}),
+        "policy": policy,
+        "samples": rows,
+        "skipped": skipped,
+        "stopped": stop_error is not None,
+        "stop_reason": stop_error.row if stop_error is not None else None,
+        "stage2_spec": stage2_spec,
+        "mean_generated_rgb_mse": (sum(row["generated_rgb_mse"] for row in rows) / len(rows) if rows else None),
+        "seconds": time.perf_counter() - started,
+    }
+    _atomic_json(directory / "summary.json", report)
+    return report
+
+
+def _render_one(
+    model: LTXVideo,
+    sample: Sample,
+    cfg: dict,
+    render_cfg: dict,
+    joint: JointConfig,
+    directory: Path,
+    jobs: Path,
+    timeout: int,
+    epoch: int,
+    stage2_spec: dict | None,
+) -> dict:
+    """Produce one latent in the parent and delegate all RGB work to a child."""
+    tick = time.perf_counter()
+    metadata: dict = {}
+    seed: int | None = None
+    try:
+        draw = read_draw(sample, render_cfg, epoch=-1, repeat=0)
+        metadata = draw.metadata
+        example = prepare(model, draw, empty_prompt=None, profile=True)
+        seed = random.Random(f"render/{cfg['seed']}/{sample.subset}/{sample.id}").getrandbits(63)
+        generator = torch.Generator(device=model.device).manual_seed(seed)
+        inference_stats: dict = {}
+        generated = denoise_joint(
+            model,
+            example.bank,
+            example.text[0],
+            example.text[1],
+            MultiModalGuider(MultiModalGuiderParams(cfg_scale=1.0)),
+            generator,
+            joint,
+            stats=inference_stats,
+        )
+        if not torch.isfinite(generated).all():
+            raise FloatingPointError(f"{sample.id}: non-finite generated latent")
+        y1, x1, y2, x2 = example.bank.box
+        latent_drift = (
+            (generated[0, :, :, y1:y2, x1:x2] - example.bank.latent[:, : generated.size(2)]).abs().amax().item()
+        )
+        if not math.isfinite(latent_drift) or latent_drift != 0:
+            raise FloatingPointError(f"{sample.id}: non-finite reconstruction or observed latent drift")
+        path = directory / f"{sample.id}.mp4"
+        job = {
+            "id": sample.id,
+            "base_config": cfg["base_config"],
+            "device": str(model.device),
+            "precision": cfg["precision"],
+            "latent": generated.detach().cpu(),
+            "generator_state": generator.get_state().cpu(),
+            "source": sample.video.relative_to(project_path(".")).as_posix(),
+            "output": path.relative_to(project_path(".")).as_posix(),
+            "generation_mask": metadata["generation_mask"].cpu(),
+            "spatial_scale": (model.scale_factors.height, model.scale_factors.width),
+            "bbox_pixel": metadata["bbox_pixel"],
+        }
+        del generated, example, draw
+        cleanup_accelerator_memory(model.device)
+        try:
+            with tempfile.TemporaryDirectory(dir=jobs, prefix=f"{epoch:03d}-{sample.id}-") as temporary:
+                child = _decode_in_child(job, Path(temporary), timeout)
+        except _ChildFailure as failure:
+            failure.row.update(
+                subset=sample.subset,
+                epoch=epoch,
+                seed=seed,
+                mask_type=metadata.get("mask_type"),
+                generation_ratio=metadata.get("actual_generation_ratio"),
+                elapsed_seconds=time.perf_counter() - tick,
+            )
+            raise
+        row = {
+            **{key: value for key, value in child.items() if key != "status"},
+            "subset": sample.subset,
+            "epoch": epoch,
+            "seed": seed,
+            "mask_type": metadata["mask_type"],
+            "generation_ratio": metadata["actual_generation_ratio"],
+            "bbox_pixel": metadata["bbox_pixel"],
+            "max_observed_latent_drift": latent_drift,
+            "stage2_spec": stage2_spec,
+            "inference_stats": inference_stats,
+            "elapsed_seconds": time.perf_counter() - tick,
+        }
+        _atomic_json(path.with_suffix(".json"), row)
+        return row
+    finally:
+        cleanup_accelerator_memory(model.device)
+
+
 @torch.inference_mode()
 def render_validation(
     model: LTXVideo,
@@ -48,16 +406,15 @@ def render_validation(
     output: Path,
     epoch: int,
 ) -> dict:
-    """Denoise and decode every fixed Short validation original.
-
-    The same epoch=-1 draw supplies the observation mask and cached text at
-    baseline and after every epoch. A local generator supplies identical
-    starting noise without changing the training RNG streams.
-    """
+    """Denoise in the trainer, then isolate VAE decoding and MP4 I/O per video."""
     if type(epoch) is not int or epoch < 0:
         raise ValueError("Validation render epoch must be a nonnegative integer")
     if not held_out or any(sample.subset != "121f" or sample.split != "validation" for sample in held_out):
         raise ValueError("Validation rendering requires fixed Short validation originals")
+    policy = cfg.get("render_on_error", "skip" if cfg.get("overfit_manifest") else "stop")
+    timeout = cfg.get("render_timeout", 600)
+    if policy not in ("stop", "skip") or type(timeout) is not int or timeout < 1:
+        raise ValueError("Expected render_on_error stop/skip and a positive integer render_timeout")
     render_cfg = _render_config(cfg)
     inference_cfg = json.loads(json.dumps(cfg.get("hierarchical", {})))
     if not inference_cfg:
@@ -65,89 +422,70 @@ def render_validation(
 
         inference_cfg = yaml.safe_load(project_path("configs/inference.yaml").read_text())["hierarchical"]
     joint = JointConfig(**inference_cfg)
+    raw_stage2_spec = getattr(model, "stage2_spec", None)
+    stage2_spec = json.loads(json.dumps(raw_stage2_spec, allow_nan=False)) if raw_stage2_spec is not None else None
     directory = output / "validation" / f"epoch_{epoch:03d}"
     directory.mkdir(parents=True, exist_ok=True)
+    jobs = output / ".render_jobs"
+    jobs.mkdir(exist_ok=True)
     mode = model.training
     python_rng = random.getstate()
-    rows = []
+    rows: list[dict] = []
+    skipped: list[dict] = []
     devices = [model.device] if model.device.type == "cuda" else []
     started = time.perf_counter()
+    stop_error = None
     try:
         model.eval()
         with torch.random.fork_rng(devices=devices):
             for sample in held_out:
-                tick = time.perf_counter()
-                draw = read_draw(sample, render_cfg, epoch=-1, repeat=0)
-                metadata = draw.metadata
-                example = prepare(model, draw, empty_prompt=None, profile=True)
-                seed = random.Random(f"render/{cfg['seed']}/{sample.subset}/{sample.id}").getrandbits(63)
-                generator = torch.Generator(device=model.device).manual_seed(seed)
-                generated = denoise_joint(
-                    model,
-                    example.bank,
-                    *example.text,
-                    MultiModalGuider(MultiModalGuiderParams(cfg_scale=1.0)),
-                    generator,
-                    joint,
-                )
-                y1, x1, y2, x2 = example.bank.box
-                latent_drift = (
-                    (generated[0, :, :, y1:y2, x1:x2] - example.bank.latent[:, : generated.size(2)]).abs().amax().item()
-                )
-                decoded = model.decode_video(generated, generator=generator)[0].float().cpu().add(1).div(2).clamp(0, 1)
-                source, source_fps = read_video(sample.video, max_frames=121)
-                if source.shape != (121, 3, 768, 768) or decoded.shape != (3, 121, 768, 768):
-                    raise ValueError(f"{sample.id}: expected source and decoded RGB at 121x768x768")
-                target = source.permute(1, 0, 2, 3)
-                mask = _pixel_mask(
-                    metadata["generation_mask"],
-                    (model.scale_factors.height, model.scale_factors.width),
-                    tuple(decoded.shape[-2:]),
-                )
-                error = (decoded[:, :, mask] - target[:, :, mask]).float()
-                mse = error.square().mean().item()
-                if not (math.isfinite(mse) and math.isfinite(latent_drift)) or latent_drift != 0:
-                    raise FloatingPointError(f"{sample.id}: non-finite reconstruction or observed latent drift")
-                x, y, right, bottom = metadata["bbox_pixel"]
-                decoded[:, :, y:bottom, x:right] = target[:, :, y:bottom, x:right]
-                observed_error = (
-                    (decoded[:, :, y:bottom, x:right] - target[:, :, y:bottom, x:right]).abs().amax().item()
-                )
-                path = directory / f"{sample.id}.mp4"
-                save_video(decoded, path, fps=float(source_fps), video_format="CFHW")
-                row = {
-                    "subset": sample.subset,
-                    "id": sample.id,
-                    "epoch": epoch,
-                    "seed": seed,
-                    "output": path.relative_to(project_path(".")).as_posix(),
-                    "frames": int(decoded.size(1)),
-                    "fps": float(source_fps),
-                    "mask_type": metadata["mask_type"],
-                    "generation_ratio": metadata["actual_generation_ratio"],
-                    "generated_pixels_per_frame": int(mask.sum()),
-                    "bbox_pixel": metadata["bbox_pixel"],
-                    "generated_rgb_mse": mse,
-                    "generated_rgb_psnr": None if mse == 0 else -10.0 * math.log10(mse),
-                    "max_observed_rgb_error": observed_error,
-                    "max_observed_latent_drift": latent_drift,
-                    "elapsed_seconds": time.perf_counter() - tick,
-                }
-                path.with_suffix(".json").write_text(json.dumps(row, indent=2))
-                rows.append(row)
-                del decoded, generated, source, target, error, example, draw
+                sample_started = time.perf_counter()
+                try:
+                    row = _render_one(
+                        model,
+                        sample,
+                        cfg,
+                        render_cfg,
+                        joint,
+                        directory,
+                        jobs,
+                        timeout,
+                        epoch,
+                        stage2_spec,
+                    )
+                except _ChildFailure as child_error:
+                    failure = child_error
+                except (ValueError, RuntimeError, OSError, ArithmeticError) as error:
+                    failure = _failure(
+                        sample.id, str(error) or type(error).__name__, exception_type=type(error).__name__
+                    )
+                    failure.row.update(
+                        subset=sample.subset, epoch=epoch, elapsed_seconds=time.perf_counter() - sample_started
+                    )
+                else:
+                    rows.append(row)
+                    continue
+                skipped.append(failure.row)
+                print(json.dumps({"event": "render_failed", **failure.row}, allow_nan=False), flush=True)
+                if failure.critical or policy == "stop":
+                    stop_error = failure
+                    break
     finally:
-        # The optimizer and DiT stay resident. The decoder is only needed for
-        # these MP4s and otherwise needlessly raises the following train peak.
-        model._decoder = None
         cleanup_accelerator_memory(model.device)
         model.train(mode)
         random.setstate(python_rng)
-    report = {
-        "epoch": epoch,
-        "samples": rows,
-        "mean_generated_rgb_mse": sum(row["generated_rgb_mse"] for row in rows) / len(rows),
-        "seconds": time.perf_counter() - started,
-    }
-    (directory / "summary.json").write_text(json.dumps(report, indent=2))
+    report = _summary(directory, cfg, epoch, policy, rows, skipped, started, stop_error, stage2_spec)
+    if stop_error is not None:
+        raise RenderChildError(json.dumps(stop_error.row, allow_nan=False))
     return report
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--decode-job", type=Path, required=True)
+    args = parser.parse_args()
+    raise SystemExit(_child_main(args.decode_job))
+
+
+if __name__ == "__main__":
+    main()

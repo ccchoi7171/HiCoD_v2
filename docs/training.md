@@ -137,9 +137,9 @@ apply zero-dropout [mixed video LoRA](../models/lora.py).
 | Projection | Rank / alpha | Layers in the 22B video branch |
 | --- | --- | --- |
 | `attn1.{to_q,to_k,to_v,to_out.0}` | 128/128 | 192 |
-| `attn2.{to_q,to_k,to_v,to_out.0}` | 128/128 | 192 |
+| `attn2.{to_q,to_k,to_v,to_out.0}` | 64/64 | 192 |
 | `adaln_single.linear` | 128/128 | 1 |
-| `ff.net.0.proj`, `ff.net.2` | 64/64 | 96 |
+| `ff.net.0.proj`, `ff.net.2` | 128/128 | 96 |
 
 The prompt AdaLN, timestep embedding MLP, scale-shift tables, original
 weights, VAE and text encoder stay frozen. Audio modules are excluded.
@@ -160,6 +160,7 @@ omitted options retain the loaded YAML value. `--min-learning-rate` writes
 --batch-size --gradient-accumulation-steps
 --gradient-checkpointing / --no-gradient-checkpointing
 --save-every-samples --validate-every-epochs --validation-limit
+--render-on-error {stop,skip} --render-timeout SECONDS
 --short-limit --long-limit --seed --output-dir --resume
 --lora-rank --lora-alpha --self-rank --self-alpha
 --cross-rank --cross-alpha --adaln-rank --adaln-alpha
@@ -180,7 +181,7 @@ Stage 1 additionally accepts `--long-repeats`; its 16-Active and minimum
 Long-stride invariants remain guarded even though their legacy flags still
 appear in `--help`. `--inference-steps` is restricted to explicit Stage 1
 validation. Stage 2 accepts `--short-per-long` and
-`--utility-learning-rate`. A fresh Stage 2 run uses `--stage1-adapter`; a
+`--fusion-learning-rate`, `--fusion-mode`, `--[no-]train-lora` and `--[no-]memory-ablation`. A fresh Stage 2 run uses `--stage1-adapter`; a
 resumed Stage 2 run uses `--resume`. The two flags are mutually exclusive.
 Supplying `--resume` also clears any `stage1_adapter` in the loaded YAML so a
 resume cannot silently load two initialization sources. `overfit_manifest`
@@ -260,13 +261,12 @@ missing quartet can only be counted from the expected totals in that case.
    the data. The Stage 1 DiT always receives local temporal ranks 0–15,
    with the causal first-frame cell and keyframe flag at local zero.
    No memory tokens, reference maps, correction modules or Utility losses
-   participate. Stage 2 v3 uses the same local time origin.
-5. The [sampler](../training/stage1/sampling.py) picks Mixed (80%) or Pure
-   insertion (20%) per sample. Both draw one FP32 time tau uniformly in
-   [0, 2) and 16 independent FP32 sigmas conditioned on that time, between
-   max(0, 1−tau) and min(1, 2−tau). Insertion chooses a uniform count from
-   1 to 16 and sets that many randomly selected distinct entries to 1.
-   Every epsilon element is an independent standard normal draw.
+   participate. Stage 2 V2 uses the same local time origin.
+5. The [shared clock](../hicod/schedule.py) selects a scheduled state (50%),
+   one uniform level shared by all frames (30%) or independent levels (20%).
+   Scheduled draws use full 16-Active windows of a virtual hierarchical video.
+   The other two modes sample positive integer levels in units of 1/30.
+   Each epsilon element is an independent standard normal draw.
 6. On generated cells, `z = (1 − sigma) * GT + sigma * epsilon` and
    `target = epsilon − GT` use FP32. Observed cells take the RGB-derived
    encoding and timestep zero. A single joint forward uses a compact FP32
@@ -275,7 +275,7 @@ missing quartet can only be counted from the expected totals in that case.
    consumes the cached mask including left padding. An empty prompt is
    encoded once before loading the DiT when dropout is enabled.
 7. The pinned Flexible loss is the sum of squared velocity errors over
-   generated tokens divided by their count times 128 channels, averaged
+   generated tokens of moving frames divided by their count times 128 channels, averaged
    over samples. No extra scheduler weighting or padding is applied.
    Samples without generated tokens are invalid.
 
@@ -286,7 +286,7 @@ After the preflight passes, start a new run in an empty directory under
 
 ```bash
 python train.py --stage stage1 --config configs/stage1.yaml
-python train.py --stage stage1 --resume outputs/stage1/last.safetensors
+python train.py --stage stage1 --resume outputs/v2/stage1/last.safetensors
 ```
 
 Each GPU processes one BF16 joint example per forward. The default serial
@@ -308,19 +308,31 @@ saved cursor and scheduler against that configuration.
 
 Every 5,000 global training examples, the first completed update crossing
 the threshold writes `sample_NNNNNNNNN.safetensors` and a matching `.pt`.
-The name records the actual count. `last` follows every periodic and
-epoch-end save. `best` follows the lowest validation FM loss. Rank zero
-evaluates and saves once at each epoch end. Validation contributes zero
-training examples and zero updates. Use `--save-every-samples` to specify
+The name records the actual count. Both stages retain numbered epoch pairs
+and refresh `last` before scheduled validation. Rank zero completes the
+fixed FM evaluation and updates `best` for an improved score before any
+optional video renders. Stage 1 minimizes validation FM loss. Validation
+contributes zero training examples and zero updates. Use `--save-every-samples` to specify
 the interval in samples. Stage 2 also counts samples. Only the baseline uses `--save-every`.
 
 Resume in place from `last.safetensors`. To branch from another saved
 adapter, choose an empty `--output-dir` under `outputs/`. Keep its matching
 `.pt` for AdamW, linear scheduler, step, completed sample count, zero-based
 epoch and cursor, per-rank RNG, validation history and data/configuration
-fingerprints. The paired files share a run ID. Old training states use a
-different policy and cannot resume this run. Inference and Stage 2 only
-need the adapter.
+fingerprints. The paired files share a run ID. Preserve the matching
+`validation/epoch_NNN/metrics.json` when moving a run. It records the
+current score and whether video rendering is pending, so the optimizer
+snapshot only has to be written once. A missing or stale result causes
+the pending evaluation to run again before the next update, including on
+the final epoch. Earlier completed snapshots with no pending flag retain
+their original resume behavior. Inference and fresh Stage 2 initialization
+only need the adapter.
+
+Rendering is disabled in production by default. When enabled,
+`--render-on-error stop` stops on the first failed video. The
+[overfit experiment](overfit.md) defaults to `skip`. The decoder timeout
+defaults to 600 seconds per video. Both controls can change on resume.
+They leave the FM evaluation, validation roster and training draws unchanged.
 
 `split.json` stores subset, ID, source group and split. Resume and validation
 compare project-relative filenames, sizes and modification times. Each
@@ -329,8 +341,8 @@ the output directory. `train.jsonl` records applied and next LR, draw
 details, timing and peak allocated memory at the logging interval.
 
 ```bash
-python train.py --stage stage1 --validate --resume outputs/stage1/best.safetensors
-python train.py --stage stage1 --validate --resume outputs/stage1/best.safetensors \
+python train.py --stage stage1 --validate --resume outputs/v2/stage1/best.safetensors
+python train.py --stage stage1 --validate --resume outputs/v2/stage1/best.safetensors \
     --validation-limit 2 --diagnose --inference-steps 4
 ```
 
@@ -341,13 +353,13 @@ or settings. An explicit smaller evaluation can select a subset of the saved
 keys. Check that `validation_signature` matches before comparing results.
 Older adapters without validation metadata report `checkpoint_bound=false`.
 
-Each held-out video uses a fixed grid, mask, Gaussian noise and base sigma
-draw. Score Mixed and Pure insertion once each, with caption dropout off
-and isolated RNG. The primary score averages 0.8 × Mixed + 0.2 × Pure
-over originals. Subset, source, stride and mask summaries use this same
-weighting. Mode means use one loss per original. Sigma bins use one
-generated-region velocity MSE per Active from both forwards, with a
-separate bin for exactly 1. The default evaluation has no rollout.
+Each held-out video uses a fixed grid, mask and Gaussian noise. Evaluate
+the three V2 modes with caption dropout disabled. The primary score uses
+the configured mode weights (0.50 scheduled, 0.30 uniform, 0.20 independent)
+and averages over originals. Diagnostic groups include phase, insertion
+interval, waiting threshold and noise level. The optional
+`waiting_loss: include` scores positive-sigma paused frames as well.
+All configurations exclude zero-sigma targets.
 
 `--diagnose` blocks peer self-attention in every layer while preserving
 positions and timesteps. Positive `error_reduction` means the joint velocity
@@ -361,9 +373,10 @@ without CFG, memory, hierarchical insertion or pixel decoding.
 The [Stage 2 guide](stage2.md) describes the sampler, objective and checkpoint
 contract. Both stages share the quartet index, original-video split, crop
 encoder and generated-region flow objective. Stage 2 alternates old and new
-positions within each 16-Active window. On Long clips, each generated query
-uses the predicted source biases during the same forward pass that supplies
-its local gradient supervision. Short clips use the memory-free FM path.
+positions within scheduled 16-Active windows. Long clips use K/V-only
+Observation attention and a block-local CAFN gate. Short clips use the
+memory-free FM path. The default validation compares matched Memory ON/OFF
+predictions on Long clips.
 
 `training.stage2.long_clip.prepare_pair` and `sample_stage2` remain available
 for legacy prefix callers. The training runner uses `epoch_plans`, `read_draw`

@@ -18,6 +18,8 @@ _OPTIONAL = {
     "self_alpha",
     "cross_rank",
     "cross_alpha",
+    "text_rank",
+    "text_alpha",
     "adaln_rank",
     "adaln_alpha",
     "ffn_rank",
@@ -37,15 +39,31 @@ def validate_stage_lora(settings: dict) -> None:
         raise ValueError("LoRA ranks must be integers >= 2 and alphas must be integers >= 1")
     if type(settings["dropout"]) not in (int, float) or not 0 <= settings["dropout"] <= 1:
         raise ValueError("LoRA dropout must lie in [0, 1]")
+    for suffix in ("rank", "alpha"):
+        if f"cross_{suffix}" in settings and f"text_{suffix}" in settings:
+            raise ValueError(f"Use text_{suffix}; cross_{suffix} is a legacy alias")
 
 
 def _pair(settings: dict, group: str) -> tuple[int, int]:
-    return settings.get(group + "_rank", settings["rank"]), settings.get(group + "_alpha", settings["alpha"])
+    aliases = ("text", "cross") if group == "cross" else (group,)
+
+    def value(suffix: str) -> int:
+        return next(
+            (settings[f"{name}_{suffix}"] for name in aliases if f"{name}_{suffix}" in settings),
+            settings[suffix],
+        )
+
+    return value("rank"), value("alpha")
 
 
 def _patterns(settings: dict, index: int) -> dict[str, int]:
     patterns = {}
-    for group, targets in (("self", SELF_ATTENTION), ("cross", CROSS_ATTENTION), ("adaln", (ADALN,)), ("ffn", FFN)):
+    for group, targets in (
+        ("self", SELF_ATTENTION),
+        ("cross", CROSS_ATTENTION),
+        ("adaln", (ADALN,)),
+        ("ffn", FFN),
+    ):
         value = _pair(settings, group)[index]
         default = settings[("rank", "alpha")[index]]
         if value != default:
@@ -81,7 +99,10 @@ class MixedVideoLoRA(LoraConfig):
         )
 
     def pair_for(self, name: str) -> tuple[int, int]:
-        suffix = next((target for target in (*ATTENTION, ADALN, *FFN) if name.endswith(target)), None)
+        suffix = next(
+            (target for target in (*ATTENTION, ADALN, *FFN) if name.endswith(target)),
+            None,
+        )
         if suffix is None:
             raise ValueError(f"Unknown video LoRA target {name}")
         key = re.escape(suffix)

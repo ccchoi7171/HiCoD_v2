@@ -35,6 +35,9 @@ hierarchical:
   window_overlap: 4
   insertion_interval: 8
   denoising_steps: 30  # T at depth zero
+  schedule_version: v2
+  waiting_step: 24  # Pause at sigma=0.2, then finish every Active jointly.
+  memory_compression: v2
   noise_schedule: linear
   blending: linear_velocity
   prompt_sigma: 0.5  # Provisional, for the text AdaLN only

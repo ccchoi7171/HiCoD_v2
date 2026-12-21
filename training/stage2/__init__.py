@@ -1,1 +1,1 @@
-"""Joint mixed-noise denoising with gradient-supervised reference utility."""
+"""Mixed-noise denoising with independent Observation attention and CAFN."""

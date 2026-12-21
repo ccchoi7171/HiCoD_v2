@@ -26,19 +26,21 @@ def _number(x, low: float, high: float = math.inf) -> bool:
 
 
 def checked_config(raw: dict) -> dict:
-    """Validate the independent sampler and preserve the inference preset as metadata."""
-    from hicod.utility import validate_utility
+    """Validate the v2 schedule-conditioned Observation integration experiment."""
+    from hicod.fusion import validate_fusion
 
     raw = dict(raw)
+    raw.setdefault("render_on_error", "skip" if raw.get("overfit_manifest") else "stop")
+    raw.setdefault("render_timeout", 600)
     saved_timeline = raw.pop("hierarchical", None)
     _keys(
         raw,
         """stage base_config inference_config device precision seed stage1_adapter resume output_dir
-          data caption_dropout memory spatial_mask sampling utility cpu_prefetch lora
-          gradient_checkpointing gradient_accumulation_steps epochs learning_rate utility_learning_rate
+          data caption_dropout memory compression spatial_mask sampling fusion training cpu_prefetch lora
+          gradient_checkpointing gradient_accumulation_steps epochs learning_rate fusion_learning_rate
           final_learning_rate weight_decay max_grad_norm batch_size save_every_samples log_every
           validate_every_epochs validation_limit short_limit long_limit overfit_manifest
-          render_validation validation""",
+          render_validation render_on_error render_timeout validation""",
         "Stage 2",
     )
     cfg = dict(raw)
@@ -65,6 +67,7 @@ def checked_config(raw: dict) -> dict:
         "save_every_samples",
         "log_every",
         "validate_every_epochs",
+        "render_timeout",
     ):
         if type(cfg[name]) is not int or cfg[name] < 1:
             raise ValueError(f"Expected a positive integer for {name}")
@@ -75,9 +78,11 @@ def checked_config(raw: dict) -> dict:
     for name in ("cpu_prefetch", "gradient_checkpointing", "render_validation"):
         if type(cfg[name]) is not bool:
             raise ValueError(f"Expected true/false for {name}")
+    if cfg["render_on_error"] not in ("stop", "skip"):
+        raise ValueError("render_on_error must be stop or skip")
     for name in (
         "learning_rate",
-        "utility_learning_rate",
+        "fusion_learning_rate",
         "max_grad_norm",
         "weight_decay",
     ):
@@ -91,8 +96,17 @@ def checked_config(raw: dict) -> dict:
         if not isinstance(manifest, str) or not manifest:
             raise ValueError("overfit_manifest must be a project-relative path or null")
         project_path(manifest)
-    if cfg["memory"] != "sparse" or not _number(cfg["caption_dropout"], 0, 1):
-        raise ValueError("Use sparse memory and caption_dropout in [0,1]")
+    if (
+        cfg["memory"] not in ("sparse", "full")
+        or cfg["compression"] != "v2"
+        or not _number(cfg["caption_dropout"], 0, 1)
+    ):
+        raise ValueError("Use v2 compression, sparse/full memory and caption_dropout in [0,1]")
+    _keys(cfg["training"], "train_lora waiting_loss", "training")
+    if type(cfg["training"]["train_lora"]) is not bool:
+        raise ValueError("training.train_lora must be true/false")
+    if cfg["training"]["waiting_loss"] not in ("exclude", "include"):
+        raise ValueError("training.waiting_loss must be exclude or include")
     data = cfg["data"]
     _keys(
         data,
@@ -136,30 +150,20 @@ def checked_config(raw: dict) -> dict:
     sample_mask(random.Random(0), mask)
     timeline = yaml.safe_load(project_path(cfg["inference_config"]).read_text())["hierarchical"]
     JointConfig(**timeline)
+    if timeline.get("schedule_version") != "v2" or timeline.get("memory_compression") != "v2":
+        raise ValueError("Stage 2 V2 requires the V2 inference schedule and Memory compression")
     if saved_timeline is not None and saved_timeline != timeline:
         raise ValueError("Saved configuration and current inference schedule disagree")
     cfg["hierarchical"] = timeline
-    _keys(cfg["sampling"], "active_count short_per_long insertion_probability", "sampling")
-    SamplerConfig.from_dict(cfg["sampling"])
+    if SamplerConfig.from_dict(cfg["sampling"]).schedule is None:
+        raise ValueError("V2 training requires sampling.schedule")
+    if timeline["window_size"] != 16 or timeline["window_overlap"] != 4:
+        raise ValueError("V2 scheduled training uses 16-Active windows with overlap 4")
     val = cfg["validation"]
-    _keys(val, "contrast delta probes", "validation")
-    if (
-        val["contrast"]
-        not in (
-            "zero",
-            "shuffle",
-            "summary",
-            "full",
-            "gradient",
-            "perturb",
-            "new_observed",
-            "new_generated",
-        )
-        or not _number(val["delta"], 0)
-        or val["delta"] == 0
-        or type(val["probes"]) is not int
-        or val["probes"] < 1
-    ):
-        raise ValueError("Invalid validation contrast, delta or probe count")
-    validate_utility(cfg["utility"])
+    _keys(val, "memory_ablation", "validation")
+    if type(val["memory_ablation"]) is not bool:
+        raise ValueError("validation.memory_ablation must be true/false")
+    validate_fusion(cfg["fusion"])
+    if not cfg["fusion"]["enabled"]:
+        raise ValueError("Stage 2 training requires fusion; use inference flags for no-fusion ablations")
     return cfg

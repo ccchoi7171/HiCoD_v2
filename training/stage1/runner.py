@@ -32,9 +32,10 @@ from training.stage1.active import (
     timestamp,
 )
 from training.stage1.index import Sample, build_index
-from training.stage1.sampling import sample_sigmas, simulate
+from training.stage1.sampling import simulate
 from training.stage1.validation import check_validation, evaluate, validation_spec
 from training.trainer import accumulated_step, load_lora, resume, save_checkpoint
+from training.validation import validate_checkpoint
 
 
 def _check_config(cfg: dict) -> None:
@@ -55,6 +56,10 @@ def _check_config(cfg: dict) -> None:
     ):
         if type(cfg[name]) is not int or cfg[name] < 1:
             raise ValueError(f"Expected positive integer {name}")
+    if cfg.get("render_on_error", "stop") not in ("stop", "skip"):
+        raise ValueError("render_on_error must be stop or skip")
+    if type(cfg.get("render_timeout", 600)) is not int or cfg.get("render_timeout", 600) < 1:
+        raise ValueError("Expected positive integer render_timeout")
     if type(cfg["cpu_prefetch"]) is not bool or type(cfg["gradient_checkpointing"]) is not bool:
         raise ValueError("cpu_prefetch and gradient_checkpointing must be true or false")
     if (cfg["active_count"], cfg["long_min_stride"]) != (16, 2):
@@ -69,13 +74,28 @@ def _check_config(cfg: dict) -> None:
             raise ValueError(f"Invalid {key}")
     if cfg["final_learning_rate"] > cfg["learning_rate"]:
         raise ValueError("final_learning_rate must not exceed learning_rate")
-    if cfg["noise_probabilities"] != {"mixed": 0.8, "pure": 0.2}:
-        raise ValueError("Final Stage 1 requires mixed/pure noise probabilities 0.8/0.2")
+    schedule = cfg.get("schedule")
+    if not isinstance(schedule, dict) or set(schedule) != {
+        "cycle_steps",
+        "insertion_intervals",
+        "waiting_steps",
+        "mode_probabilities",
+        "waiting_loss",
+    }:
+        raise ValueError("Stage 1 requires the complete V2 schedule configuration")
+    if schedule["cycle_steps"] != 30 or schedule["waiting_loss"] not in ("exclude", "include"):
+        raise ValueError("Stage 1 requires a 30-step cycle and a valid waiting_loss policy")
+    from hicod.schedule import sample_training_state
+
+    sample_training_state(
+        random.Random(0),
+        cfg["active_count"],
+        {key: value for key, value in schedule.items() if key != "waiting_loss"},
+    )
     validate_stage_lora(cfg.get("lora", {}))
     obsolete = {"save_every", "validations_per_epoch", "early_stopping"} & cfg.keys()
     if obsolete:
         raise ValueError(f"Obsolete Stage 1 settings: {sorted(obsolete)}")
-    sample_sigmas(random.Random(0), cfg["active_count"], cfg["noise_probabilities"])
     sample_mask(random.Random(0), cfg["spatial_mask"])
 
 
@@ -220,13 +240,13 @@ def _step(model, params, optimizer, inputs, count, cfg, empty_prompt, profile):
 def _signature(cfg: dict, fingerprint: str) -> dict:
     # Epoch budget determines the LR horizon and therefore belongs to the
     # exact resume contract. Logging and device placement do not.
-    mutable = {"output_dir", "resume", "log_every", "device", "cpu_prefetch"}
+    mutable = {"output_dir", "resume", "log_every", "device", "cpu_prefetch", "render_on_error", "render_timeout"}
     settings = {k: v for k, v in cfg.items() if k not in mutable}
     digest = hashlib.sha256(json.dumps(settings, sort_keys=True).encode())
     digest.update(project_path(cfg["base_config"]).read_bytes())
     return {
         "stage": "stage1",
-        "version": 3,
+        "version": 4,
         "world_size": _rank_world()[1],
         "seed": cfg["seed"],
         "index": fingerprint,
@@ -323,7 +343,8 @@ def _train(cfg, model, params, empty_prompt, training, held_out, report, output)
             if model.device.type == "cuda":
                 torch.cuda.set_rng_state(cuda_rng, model.device)
         if (
-            not 0 <= state["epoch"] < cfg["epochs"]
+            not 0 <= state["epoch"] <= cfg["epochs"]
+            or (state["epoch"] == cfg["epochs"] and (state["next_sample"] or "validation_id" not in state))
             or not 0 <= state["next_sample"] < per_epoch
             or state["next_sample"] % accum
             or step != state["epoch"] * updates + state["next_sample"] // accum
@@ -350,6 +371,8 @@ def _train(cfg, model, params, empty_prompt, training, held_out, report, output)
                 config=cfg,
                 signature=data_spec,
                 resumed_step=step,
+                pending_validation=state.get("pending_validation", False),
+                pending_render=state.get("pending_render", False),
                 samples_per_epoch=per_epoch,
                 effective_batch=accum,
                 updates_per_epoch=updates,
@@ -363,16 +386,31 @@ def _train(cfg, model, params, empty_prompt, training, held_out, report, output)
                 checkpoint_every_samples=cfg["save_every_samples"],
             )
 
-    def save_canonical(name: str, *, best: bool) -> None:
+    def finish_validation() -> None:
+        validate_checkpoint(
+            model,
+            held_out,
+            cfg,
+            output,
+            state,
+            step,
+            evaluate=evaluate,
+            record=_record,
+            publish=_publish_checkpoint_alias,
+        )
+
+    def save_canonical(name: str, *, validation_due: bool) -> None:
         started = timestamp(model.device, True)
         state.update(scheduler=scheduler.state_dict(), scaler=None, python_rng=random.getstate())
         path = output / f"{name}.safetensors"
-        save_checkpoint(path, model, optimizer, step, model.device, data_spec, stage_state=state)
+        if validation_due:
+            state["pending_validation"] = True
+        token = save_checkpoint(path, model, optimizer, step, model.device, data_spec, stage_state=state)
         latest = output / "last.safetensors"
         if path != latest:
             _publish_checkpoint_alias(path, latest)
-        if best:
-            _publish_checkpoint_alias(latest, output / "best.safetensors")
+        if not state["next_sample"] and name.startswith("sample_"):
+            _publish_checkpoint_alias(path, output / f"epoch_{state['epoch']:03d}.safetensors")
         _record(
             log,
             event="checkpoint",
@@ -388,8 +426,17 @@ def _train(cfg, model, params, empty_prompt, training, held_out, report, output)
             next_sample=state["next_sample"],
             completed_samples=state["completed_samples"],
             latest="last.safetensors",
-            best=best,
+            pending_validation=validation_due,
+            run_id=token,
         )
+        if validation_due:
+            state["validation_id"] = token
+            finish_validation()
+
+    if "validation_id" in state:
+        with _writer() as writer:
+            if writer:
+                finish_validation()
 
     if cfg.get("overfit_manifest") and not cfg["resume"]:
         with _writer() as writer:
@@ -456,42 +503,11 @@ def _train(cfg, model, params, empty_prompt, training, held_out, report, output)
                     **stats,
                 )
             epoch_end = end == per_epoch
-            improved = False
-            validate_epoch = epoch_end and (
+            validation_due = epoch_end and (
                 state["epoch"] % cfg["validate_every_epochs"] == 0 or state["epoch"] == cfg["epochs"]
             )
-            if validate_epoch:
-                # Free completed gradients before encoding the held-out clips.
+            if validation_due:
                 optimizer.zero_grad(set_to_none=True)
-                with _writer() as writer:
-                    if writer:
-                        started = timestamp(model.device, True)
-                        result = evaluate(model, held_out, cfg)
-                        validation_s = timestamp(model.device, True) - started
-                        value = result["loss"]
-                        state["history"].append([state["completed_samples"], value])
-                        improved = state["best"] is None or value < state["best"]
-                        if improved:
-                            state["best"] = value
-                        _record(
-                            log,
-                            event="validation",
-                            step=step,
-                            epoch=state["epoch"],
-                            completed_samples=state["completed_samples"],
-                            validation_s=validation_s,
-                            **result,
-                            best=state["best"],
-                            history=state["history"],
-                        )
-                        if cfg.get("render_validation"):
-                            from training.render import render_validation
-
-                            _record(
-                                log,
-                                event="render",
-                                **render_validation(model, held_out, cfg, output, state["epoch"]),
-                            )
             periodic = _checkpoint_due(previous_samples, state["completed_samples"], cfg["save_every_samples"])
             if periodic or epoch_end:
                 if world > 1:
@@ -501,13 +517,11 @@ def _train(cfg, model, params, empty_prompt, training, held_out, report, output)
                 with _writer() as writer:
                     if writer:
                         name = (
-                            f"epoch_{state['epoch']:03d}"
-                            if cfg.get("overfit_manifest") and epoch_end
-                            else f"sample_{state['completed_samples']:09d}"
-                            if periodic
-                            else "last"
+                            f"sample_{state['completed_samples']:09d}"
+                            if periodic and not (epoch_end and cfg.get("overfit_manifest"))
+                            else f"epoch_{state['epoch']:03d}"
                         )
-                        save_canonical(name, best=improved)
+                        save_canonical(name, validation_due=validation_due)
 
 
 @contextmanager
